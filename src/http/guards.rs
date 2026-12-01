@@ -47,7 +47,7 @@ impl SigningConfig {
     }
 
     pub fn isEnforced(&self) -> bool {
-        self.required || !self.keys.is_empty()
+        self.required
     }
 }
 
@@ -215,7 +215,7 @@ mod tests {
             keys,
             revoked_key_ids: HashSet::new(),
             max_skew_secs: 300,
-            required: false,
+            required: true,
         };
 
         let body = br#"{"scenario_id":1,"run_mode":"manual"}"#;
@@ -260,5 +260,16 @@ mod tests {
         };
         assert!(!cfg.isEnforced());
         assert!(integrityGuardAt(&cfg, &HeaderMap::new(), b"{}", 1_000).is_ok());
+
+        let mut with_keys = HashMap::new();
+        with_keys.insert("dev-key".to_string(), vec![0xAA; 16]);
+        let dev_cfg = SigningConfig {
+            keys: with_keys,
+            revoked_key_ids: HashSet::new(),
+            max_skew_secs: 300,
+            required: false,
+        };
+        assert!(!dev_cfg.isEnforced());
+        assert!(integrityGuardAt(&dev_cfg, &HeaderMap::new(), b"{}", 1_000).is_ok());
     }
 }

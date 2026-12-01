@@ -52,12 +52,12 @@ async fn main() {
     let signing = SigningConfig::fromEnv();
     if signing.isEnforced() {
         info!(
-            "Companion HMAC integrity guard enabled ({} key(s), max_skew={}s)",
+            "Companion HMAC integrity guard enforced ({} key(s), max_skew={}s)",
             signing.keys.len(),
             signing.max_skew_secs
         );
     } else {
-        warn!("INGEST_SIGNING_KEYS not set; companion HMAC integrity guard running in dev bypass mode");
+        info!("INGEST_SIGNING_REQUIRED is false; companion HMAC signing check disabled (dev mode)");
     }
 
     let state = AppState {
