@@ -1,8 +1,12 @@
 use std::net::SocketAddr;
 
 use sqlx::postgres::PgPoolOptions;
-use tracing::info;
-use umamoe_ingest::http::{self, auth::AuthBackend, AppState};
+use std::sync::Arc;
+use tracing::{info, warn};
+use umamoe_ingest::{
+    http::{self, auth::AuthBackend, guards::SigningConfig, AppState},
+    r2::R2Client,
+};
 
 #[tokio::main]
 async fn main() {
@@ -30,7 +34,38 @@ async fn main() {
     let auth_backend = AuthBackend::fromEnv();
     info!("Centralized backend authentication configured");
 
-    let state = AppState { db, auth_backend };
+    let r2 = match R2Client::fromEnv() {
+        Some(client) => {
+            info!(
+                "Cloudflare R2 configured (runs={}, replays={})",
+                client.runsBucket(),
+                client.replaysBucket()
+            );
+            Some(Arc::new(client))
+        }
+        None => {
+            warn!("R2 credentials not set; manual training runs and race replays will return 503");
+            None
+        }
+    };
+
+    let signing = SigningConfig::fromEnv();
+    if signing.isEnforced() {
+        info!(
+            "Companion HMAC integrity guard enabled ({} key(s), max_skew={}s)",
+            signing.keys.len(),
+            signing.max_skew_secs
+        );
+    } else {
+        warn!("INGEST_SIGNING_KEYS not set; companion HMAC integrity guard running in dev bypass mode");
+    }
+
+    let state = AppState {
+        db,
+        auth_backend,
+        r2,
+        signing,
+    };
 
     let app = http::createRouter(state);
 

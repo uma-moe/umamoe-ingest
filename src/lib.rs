@@ -3,4 +3,5 @@
 
 pub mod http;
 pub mod ingest;
+pub mod r2;
 mod types;

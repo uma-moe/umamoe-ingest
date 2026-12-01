@@ -3,12 +3,14 @@ use std::collections::{HashMap, HashSet};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::types::companion::SyncCategory;
 use crate::types::ingest::MAX_VETERANS;
 pub use crate::types::ingest::{
     AppError, IngestResponse, Result, VeteranCharacter, VeteranCharacterRow,
 };
 
 mod character;
+pub mod companion;
 
 use character::{hasChanged, parseGameTime};
 
@@ -151,7 +153,10 @@ pub async fn ingestVeterans(
 }
 
 // Serialize ingest writes per account.
-async fn lockAccountIngest(tx: &mut Transaction<'_, Postgres>, account_id: &str) -> Result<()> {
+pub(crate) async fn lockAccountIngest(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: &str,
+) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(account_id)
         .fetch_one(&mut **tx)
@@ -160,8 +165,36 @@ async fn lockAccountIngest(tx: &mut Transaction<'_, Postgres>, account_id: &str)
     Ok(())
 }
 
+pub(crate) async fn isSyncEnabled(
+    db: &PgPool,
+    account_id: &str,
+    category: SyncCategory,
+) -> Result<bool> {
+    let column = match category {
+        SyncCategory::SupportRoster => "sync_support_roster",
+        SyncCategory::CmResults => "sync_cm_results",
+        SyncCategory::Achievements => "sync_achievements",
+        SyncCategory::GachaPulls => "sync_gacha_pulls",
+        SyncCategory::TrainingRuns => "sync_training_runs",
+        SyncCategory::Replays => "sync_replays",
+        SyncCategory::ProfileLive => "sync_profile_live",
+    };
+
+    let sql = format!("SELECT {column} FROM companion_sync_prefs WHERE account_id = $1");
+    let flag = sqlx::query_scalar::<_, bool>(&sql)
+        .bind(account_id)
+        .fetch_optional(db)
+        .await?;
+
+    Ok(flag.unwrap_or(true))
+}
+
 // Resolve account_id from user_id and an optional query parameter.
-async fn resolveAccountId(db: &PgPool, user_id: Uuid, requested: Option<&str>) -> Result<String> {
+pub(crate) async fn resolveAccountId(
+    db: &PgPool,
+    user_id: Uuid,
+    requested: Option<&str>,
+) -> Result<String> {
     let verified: Vec<String> = sqlx::query_scalar(
         "SELECT account_id FROM linked_accounts WHERE user_id = $1 AND verification_status = 'verified'",
     )

@@ -1,0 +1,246 @@
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
+pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
+pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
+pub(crate) const DEFAULT_SIGNING_MAX_SKEW_SECS: i64 = 300;
+
+pub(crate) const FORBIDDEN_AUTH_KEYS: &[&str] = &[
+    "auth_key",
+    "sid",
+    "udid",
+    "viewer_key",
+    "session_token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "dmm_token",
+    "dmm_onetime_token",
+    "device_id",
+    "password",
+    "cookie",
+    "authorization",
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct SigningConfig {
+    pub keys: HashMap<String, Vec<u8>>,
+    pub revoked_key_ids: HashSet<String>,
+    pub max_skew_secs: i64,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncCategory {
+    SupportRoster,
+    CmResults,
+    Achievements,
+    GachaPulls,
+    TrainingRuns,
+    Replays,
+    ProfileLive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompanionSyncPrefs {
+    pub account_id: String,
+    pub sync_support_roster: bool,
+    pub sync_cm_results: bool,
+    pub sync_achievements: bool,
+    pub sync_gacha_pulls: bool,
+    pub sync_training_runs: bool,
+    pub sync_replays: bool,
+    pub sync_profile_live: bool,
+    pub allow_anon_aggregates: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompanionIngestResponse {
+    pub status: &'static str,
+    pub skipped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub inserted: i64,
+    pub updated: i64,
+    pub deleted: i64,
+    pub total: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r2_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HeartbeatResponse {
+    pub account_id: String,
+    pub server_time: DateTime<Utc>,
+    pub prefs: CompanionSyncPrefs,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProfileSupportCardInput {
+    pub support_card_id: i32,
+    pub limit_break_count: Option<i32>,
+    pub experience: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProfileIngestRequest {
+    pub name: Option<String>,
+    pub comment: Option<String>,
+    pub follower_num: Option<i32>,
+    pub own_follow_num: Option<i32>,
+    pub fans: Option<i64>,
+    pub rank_score: Option<i64>,
+    pub team_class: Option<i32>,
+    pub best_team_class: Option<i32>,
+    pub team_evaluation_point: Option<i64>,
+    pub leader_chara_dress_id: Option<i32>,
+    pub enable_circle_scout: Option<i32>,
+    pub support_card: Option<ProfileSupportCardInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SupportRosterItemInput {
+    pub support_card_id: i32,
+    #[serde(default)]
+    pub limit_break: i16,
+    #[serde(default = "defaultLevel")]
+    pub level: i16,
+    #[serde(default)]
+    pub experience: i32,
+}
+
+fn defaultLevel() -> i16 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SupportRosterIngestRequest {
+    #[serde(default)]
+    pub replace_all: bool,
+    pub cards: Vec<SupportRosterItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CmResultIngestRequest {
+    pub cm_id: i32,
+    pub round_no: i16,
+    #[serde(default = "defaultCmLeague")]
+    pub league: String,
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub wins: i16,
+    #[serde(default)]
+    pub losses: i16,
+    pub final_rank: Option<i16>,
+    #[serde(default = "defaultJsonArray")]
+    pub team_json: serde_json::Value,
+    pub recorded_at: Option<DateTime<Utc>>,
+}
+
+fn defaultCmLeague() -> String {
+    "graded".to_string()
+}
+
+fn defaultJsonArray() -> serde_json::Value {
+    serde_json::Value::Array(vec![])
+}
+
+fn defaultJsonObject() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AchievementItemInput {
+    pub kind: String,
+    pub item_id: i32,
+    #[serde(default = "defaultJsonObject")]
+    pub meta_json: serde_json::Value,
+    pub unlocked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AchievementsIngestRequest {
+    pub items: Vec<AchievementItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GachaPullItemInput {
+    pub pull_uid: String,
+    pub banner_id: i32,
+    #[serde(default = "defaultGachaType")]
+    pub gacha_type: String,
+    pub rarity: i16,
+    pub item_id: i32,
+    #[serde(default)]
+    pub is_pickup: bool,
+    #[serde(default)]
+    pub is_free: bool,
+    pub pity_count: Option<i32>,
+    pub pulled_at: Option<DateTime<Utc>>,
+}
+
+fn defaultGachaType() -> String {
+    "character".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GachaPullsIngestRequest {
+    pub pulls: Vec<GachaPullItemInput>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    Manual,
+    Independent,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrainingRunIngestRequest {
+    pub run_id: Option<Uuid>,
+    pub trained_chara_id: Option<i64>,
+    pub card_id: Option<i32>,
+    pub scenario_id: i32,
+    pub run_mode: RunMode,
+    pub rank_score: Option<i64>,
+    pub luck_score: Option<f64>,
+    #[serde(default)]
+    pub sparks_3star_count: i64,
+    #[serde(default = "defaultJsonObject")]
+    pub final_stats: serde_json::Value,
+    #[serde(default = "defaultJsonArray")]
+    pub deck: serde_json::Value,
+    #[serde(default = "defaultJsonArray")]
+    pub parents: serde_json::Value,
+    #[serde(default = "defaultJsonObject")]
+    pub sparks: serde_json::Value,
+    #[serde(default = "defaultJsonObject")]
+    pub summary_metrics: serde_json::Value,
+    pub turn_log: Option<serde_json::Value>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RaceReplayIngestRequest {
+    pub replay_id: Option<Uuid>,
+    #[serde(default = "defaultRaceKind")]
+    pub race_kind: String,
+    pub race_id: Option<i64>,
+    pub cm_id: Option<i32>,
+    #[serde(default = "defaultJsonObject")]
+    pub summary: serde_json::Value,
+    pub replay_payload: serde_json::Value,
+    pub recorded_at: Option<DateTime<Utc>>,
+}
+
+fn defaultRaceKind() -> String {
+    "cm".to_string()
+}
