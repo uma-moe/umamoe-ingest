@@ -1,4 +1,9 @@
-use axum::{extract::DefaultBodyLimit, middleware, routing::get, Json, Router};
+use axum::{
+    extract::DefaultBodyLimit,
+    middleware,
+    routing::{get, post},
+    Json, Router,
+};
 use serde_json::json;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -6,15 +11,22 @@ pub use crate::types::http::AppState;
 use crate::types::http::BODY_LIMIT;
 
 pub mod auth;
+pub mod companion;
+pub mod guards;
 pub mod ingest;
 
 pub fn createRouter(state: AppState) -> Router {
     let protected_routes = Router::new()
-        .route("/ingest/veteran", axum::routing::post(ingest::veteranList))
-        .route(
-            "/ingest/veteran/append",
-            axum::routing::post(ingest::veteranAppend),
-        )
+        .route("/ingest/veteran", post(ingest::veteranList))
+        .route("/ingest/veteran/append", post(ingest::veteranAppend))
+        .route("/ingest/profile", post(companion::profile))
+        .route("/ingest/support-roster", post(companion::supportRoster))
+        .route("/ingest/cm-result", post(companion::cmResult))
+        .route("/ingest/achievements", post(companion::achievements))
+        .route("/ingest/gacha-pulls", post(companion::gachaPulls))
+        .route("/ingest/training-run", post(companion::trainingRun))
+        .route("/ingest/race-replay", post(companion::raceReplay))
+        .route("/ingest/companion/heartbeat", post(companion::heartbeat))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::requireAuth,
@@ -44,6 +56,8 @@ mod tests {
     use tower::ServiceExt;
     use uuid::Uuid;
 
+    use crate::types::companion::SigningConfig;
+
     use super::*;
 
     #[tokio::test]
@@ -51,6 +65,8 @@ mod tests {
         let state = AppState {
             db: sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             auth_backend: auth::AuthBackend::fromEnv(),
+            r2: None,
+            signing: SigningConfig::default(),
         };
         let app = createRouter(state.clone());
         let response = app
@@ -64,7 +80,18 @@ mod tests {
             r#"{"status":"ok"}"#
         );
 
-        for path in ["/ingest/veteran", "/ingest/veteran/append"] {
+        for path in [
+            "/ingest/veteran",
+            "/ingest/veteran/append",
+            "/ingest/profile",
+            "/ingest/support-roster",
+            "/ingest/cm-result",
+            "/ingest/achievements",
+            "/ingest/gacha-pulls",
+            "/ingest/training-run",
+            "/ingest/race-replay",
+            "/ingest/companion/heartbeat",
+        ] {
             let response = app
                 .clone()
                 .oneshot(Request::post(path).body(Body::empty()).unwrap())
