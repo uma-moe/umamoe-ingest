@@ -37,3 +37,12 @@ dotenvy = "0.15"
 
 # Authentication
 async-trait = "0.1"
+
+# Layer 3 guards: HMAC integrity verification + hex key decoding
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+
+[dev-dependencies]
+# `oneshot` for middleware tests
+tower = { version = "0.5", features = ["util"] }

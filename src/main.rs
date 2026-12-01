@@ -10,6 +10,7 @@ mod auth;
 mod auth_common;
 mod errors;
 mod handlers;
+mod http;
 mod models;
 
 #[derive(Clone)]
@@ -44,6 +45,12 @@ async fn main() {
     let auth_backend = auth::AuthBackend::from_env();
     info!("Centralized backend authentication configured");
 
+    // Layer 3 of the zero-auth pipeline: both guards run before the auth
+    // callout, so unsigned or credential-leaking bodies are rejected in RAM
+    // without a network round-trip or a SQL transaction. The integrity key is
+    // unset (guard off, one warning) until a signed companion release exists.
+    let integrity_key = http::integrity_guard::IntegrityKey::from_env();
+
     let state = AppState { db, auth_backend };
 
     // 128 MB cap — generous headroom for large veteran lists
@@ -57,6 +64,11 @@ async fn main() {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
+        ))
+        .route_layer(middleware::from_fn(http::no_auth_leak_guard::no_auth_leak_guard))
+        .route_layer(middleware::from_fn_with_state(
+            integrity_key,
+            http::integrity_guard::integrity_guard,
         ));
 
     let app = Router::new()
