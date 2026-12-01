@@ -8,9 +8,11 @@ use serde::de::DeserializeOwned;
 
 use crate::ingest::{companion, AppError, Result};
 use crate::types::companion::{
-    AchievementsIngestRequest, CmResultIngestRequest, CompanionIngestResponse,
-    GachaPullsIngestRequest, HeartbeatResponse, ProfileIngestRequest, RaceReplayIngestRequest,
-    SupportRosterIngestRequest, TrainingRunIngestRequest,
+    AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
+    CompanionIngestResponse, EventRecordIngestRequest, GachaPullsIngestRequest, HeartbeatResponse,
+    LohRankingsIngestRequest, LohResultIngestRequest, ProfileIngestRequest,
+    RaceReplayIngestRequest, SupportRosterIngestRequest, TrainingRunIngestRequest,
+    TtCutoffIngestRequest,
 };
 
 use super::{
@@ -164,6 +166,96 @@ pub async fn heartbeat(
         &state.db,
         authenticated.user_id,
         params.account_id.as_deref(),
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn lohResult(
+    State(state): State<AppState>,
+    Query(params): Query<CompanionQueryParams>,
+    headers: HeaderMap,
+    authenticated: AuthenticatedUser,
+    body: Bytes,
+) -> Result<Json<CompanionIngestResponse>> {
+    let req: LohResultIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
+    companion::ingestLohResult(
+        &state.db,
+        authenticated.user_id,
+        params.account_id.as_deref(),
+        req,
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn lohRankings(
+    State(state): State<AppState>,
+    Query(params): Query<CompanionQueryParams>,
+    headers: HeaderMap,
+    authenticated: AuthenticatedUser,
+    body: Bytes,
+) -> Result<Json<CompanionIngestResponse>> {
+    let req: LohRankingsIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
+    companion::ingestLohRankings(
+        &state.db,
+        authenticated.user_id,
+        params.account_id.as_deref(),
+        req,
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn ttCutoff(
+    State(state): State<AppState>,
+    Query(params): Query<CompanionQueryParams>,
+    headers: HeaderMap,
+    authenticated: AuthenticatedUser,
+    body: Bytes,
+) -> Result<Json<CompanionIngestResponse>> {
+    let req: TtCutoffIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
+    companion::ingestTtCutoff(
+        &state.db,
+        authenticated.user_id,
+        params.account_id.as_deref(),
+        req,
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn cmCharaStats(
+    State(state): State<AppState>,
+    Query(params): Query<CompanionQueryParams>,
+    headers: HeaderMap,
+    authenticated: AuthenticatedUser,
+    body: Bytes,
+) -> Result<Json<CompanionIngestResponse>> {
+    let req: CmCharaStatsIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
+    companion::ingestCmCharaStats(
+        &state.db,
+        authenticated.user_id,
+        params.account_id.as_deref(),
+        req,
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn eventRecord(
+    State(state): State<AppState>,
+    Query(params): Query<CompanionQueryParams>,
+    headers: HeaderMap,
+    authenticated: AuthenticatedUser,
+    body: Bytes,
+) -> Result<Json<CompanionIngestResponse>> {
+    let req: EventRecordIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
+    companion::ingestEventRecord(
+        &state.db,
+        authenticated.user_id,
+        params.account_id.as_deref(),
+        req,
     )
     .await
     .map(Json)
