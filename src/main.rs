@@ -1,22 +1,8 @@
 use std::net::SocketAddr;
 
-use axum::{extract::DefaultBodyLimit, middleware, routing::get, Json, Router};
-use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::info;
-
-mod auth;
-mod auth_common;
-mod errors;
-mod handlers;
-mod models;
-
-#[derive(Clone)]
-pub struct AppState {
-    pub db: sqlx::PgPool,
-    pub auth_backend: auth::AuthBackend,
-}
+use umamoe_ingest::http::{self, auth::AuthBackend, AppState};
 
 #[tokio::main]
 async fn main() {
@@ -41,31 +27,12 @@ async fn main() {
 
     info!("Connected to database");
 
-    let auth_backend = auth::AuthBackend::from_env();
+    let auth_backend = AuthBackend::fromEnv();
     info!("Centralized backend authentication configured");
 
     let state = AppState { db, auth_backend };
 
-    // 128 MB cap — generous headroom for large veteran lists
-    const BODY_LIMIT: usize = 128 * 1024 * 1024;
-
-    let protected_routes = Router::new()
-        .route(
-            "/ingest/veteran",
-            axum::routing::post(handlers::ingest::veteran_list),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_auth,
-        ));
-
-    let app = Router::new()
-        .route("/health", get(health))
-        .merge(protected_routes)
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
+    let app = http::createRouter(state);
 
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port = std::env::var("PORT")
@@ -73,14 +40,12 @@ async fn main() {
         .parse::<u16>()
         .expect("PORT must be a valid u16");
 
-    let addr: SocketAddr = format!("{}:{}", host, port).parse().expect("Invalid address");
+    let addr: SocketAddr = format!("{}:{}", host, port)
+        .parse()
+        .expect("Invalid address");
 
     info!("🚀 Ingest server starting on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
-}
-
-async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
 }
