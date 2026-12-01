@@ -1,0 +1,6 @@
+// Project convention: functions we own use lowerCamelCase.
+#![allow(non_snake_case)]
+
+pub mod http;
+pub mod ingest;
+mod types;

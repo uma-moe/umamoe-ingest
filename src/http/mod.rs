@@ -1,0 +1,106 @@
+use axum::{extract::DefaultBodyLimit, middleware, routing::get, Json, Router};
+use serde_json::json;
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+
+pub use crate::types::http::AppState;
+use crate::types::http::BODY_LIMIT;
+
+pub mod auth;
+pub mod ingest;
+
+pub fn createRouter(state: AppState) -> Router {
+    let protected_routes = Router::new()
+        .route("/ingest/veteran", axum::routing::post(ingest::veteranList))
+        .route(
+            "/ingest/veteran/append",
+            axum::routing::post(ingest::veteranAppend),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::requireAuth,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected_routes)
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::{to_bytes, Body, Bytes},
+        extract::{Query, State},
+        http::{Request, StatusCode},
+        response::IntoResponse,
+    };
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn preservesRoutesAuthenticationAndUploadErrors() {
+        let state = AppState {
+            db: sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
+            auth_backend: auth::AuthBackend::fromEnv(),
+        };
+        let app = createRouter(state.clone());
+        let response = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            r#"{"status":"ok"}"#
+        );
+
+        for path in ["/ingest/veteran", "/ingest/veteran/append"] {
+            let response = app
+                .clone()
+                .oneshot(Request::post(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Invalid uploads must fail before opening a database transaction.
+        for append in [false, true] {
+            for (body, message) in [
+                ("not json", "Invalid JSON:"),
+                ("[{}]", "Invalid JSON: missing field `trained_chara_id`"),
+                ("[]", "Veteran list must not be empty"),
+                (
+                    r#"[{"trained_chara_id":1},{"trained_chara_id":1}]"#,
+                    "Duplicate trained_chara_id 1 in upload",
+                ),
+            ] {
+                let params = Query(ingest::VeteranListParams::default());
+                let user = auth::AuthenticatedUser {
+                    user_id: Uuid::nil(),
+                };
+                let result = if append {
+                    ingest::veteranAppend(State(state.clone()), params, user, Bytes::from(body))
+                        .await
+                } else {
+                    ingest::veteranList(State(state.clone()), params, user, Bytes::from(body)).await
+                };
+                let response = result.unwrap_err().into_response();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["status"], 400);
+                assert!(body["error"].as_str().unwrap().starts_with(message));
+            }
+        }
+    }
+}

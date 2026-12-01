@@ -1,33 +1,25 @@
 use std::collections::{HashMap, HashSet};
 
-use axum::{
-    body::Bytes,
-    extract::{Query, State},
-    Json,
-};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::{
-    auth::AuthenticatedUser,
-    errors::{AppError, Result},
-    models::{
-        has_changed, parse_game_time, IngestResponse, VeteranCharacter, VeteranCharacterRow,
-        VeteranListParams,
-    },
-    AppState,
+use crate::types::ingest::MAX_VETERANS;
+pub use crate::types::ingest::{
+    AppError, IngestResponse, Result, VeteranCharacter, VeteranCharacterRow,
 };
 
-pub async fn veteran_list(
-    State(state): State<AppState>,
-    Query(params): Query<VeteranListParams>,
-    authenticated: AuthenticatedUser,
-    body: Bytes,
-) -> Result<Json<IngestResponse>> {
-    // --- 1. Parse body ---
-    let characters: Vec<VeteranCharacter> = serde_json::from_slice(&body)
-        .map_err(|e| AppError::BadRequest(format!("Invalid JSON: {}", e)))?;
+mod character;
 
+use character::{hasChanged, parseGameTime};
+
+pub async fn ingestVeterans(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    characters: &[VeteranCharacter],
+    append: bool,
+) -> Result<IngestResponse> {
+    // Validate the upload before resolving the account.
     if characters.is_empty() {
         return Err(AppError::BadRequest(
             "Veteran list must not be empty".into(),
@@ -35,7 +27,6 @@ pub async fn veteran_list(
     }
 
     // Guard: maximum 512 veterans per account
-    const MAX_VETERANS: usize = 512;
     if characters.len() > MAX_VETERANS {
         return Err(AppError::BadRequest(format!(
             "Upload contains {} characters; maximum allowed is {}",
@@ -47,7 +38,7 @@ pub async fn veteran_list(
     // Guard: ensure no duplicate trained_chara_id in a single upload
     {
         let mut seen = HashSet::with_capacity(characters.len());
-        for c in &characters {
+        for c in characters {
             if !seen.insert(c.trained_chara_id) {
                 return Err(AppError::BadRequest(format!(
                     "Duplicate trained_chara_id {} in upload",
@@ -58,16 +49,11 @@ pub async fn veteran_list(
     }
 
     // --- 2. Resolve account_id from user ---
-    let account_id = resolve_account_id(
-        &state.db,
-        authenticated.user_id,
-        params.account_id.as_deref(),
-    )
-    .await?;
+    let account_id = resolveAccountId(db, user_id, requested_account).await?;
 
     // --- 3. Serialize and load existing rows for change detection ---
-    let mut tx = state.db.begin().await?;
-    lock_account_ingest(&mut tx, &account_id).await?;
+    let mut tx = db.begin().await?;
+    lockAccountIngest(&mut tx, &account_id).await?;
 
     let existing_rows = sqlx::query_as::<_, VeteranCharacterRow>(
         r#"
@@ -108,13 +94,13 @@ pub async fn veteran_list(
         .filter(|c| !existing_ids.contains(&c.trained_chara_id))
         .collect();
 
-    let to_delete: Vec<i64> = existing_ids.difference(&uploaded_ids).copied().collect();
+    let to_delete = reconcileIds(&existing_ids, &uploaded_ids, append)?;
 
     let to_update: Vec<&VeteranCharacter> = characters
         .iter()
         .filter(|c| {
             existing_ids.contains(&c.trained_chara_id)
-                && has_changed(c, &existing_map[&c.trained_chara_id])
+                && hasChanged(c, &existing_map[&c.trained_chara_id])
         })
         .collect();
 
@@ -126,17 +112,17 @@ pub async fn veteran_list(
     if inserted == 0 && deleted == 0 && updated == 0 {
         tx.commit().await?;
 
-        return Ok(Json(IngestResponse {
+        return Ok(IngestResponse {
             inserted: 0,
             updated: 0,
             deleted: 0,
             total: existing_ids.len() as i64,
-        }));
+        });
     }
 
     // --- 5. Apply diff inside the same transaction ---
     for chara in &to_insert {
-        insert_character(&mut tx, &account_id, chara).await?;
+        insertCharacter(&mut tx, &account_id, chara).await?;
     }
 
     if !to_delete.is_empty() {
@@ -150,25 +136,22 @@ pub async fn veteran_list(
     }
 
     for chara in &to_update {
-        update_character(&mut tx, &account_id, chara).await?;
+        updateCharacter(&mut tx, &account_id, chara).await?;
     }
 
     tx.commit().await?;
 
     let total = (existing_ids.len() as i64) + inserted - deleted;
-    Ok(Json(IngestResponse {
+    Ok(IngestResponse {
         inserted,
         updated,
         deleted,
         total,
-    }))
+    })
 }
 
-// ---------------------------------------------------------------------------
-// Helper: serialize ingest writes per account
-// ---------------------------------------------------------------------------
-
-async fn lock_account_ingest(tx: &mut Transaction<'_, Postgres>, account_id: &str) -> Result<()> {
+// Serialize ingest writes per account.
+async fn lockAccountIngest(tx: &mut Transaction<'_, Postgres>, account_id: &str) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(account_id)
         .fetch_one(&mut **tx)
@@ -177,11 +160,8 @@ async fn lock_account_ingest(tx: &mut Transaction<'_, Postgres>, account_id: &st
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Helper: resolve account_id from user_id + optional query param
-// ---------------------------------------------------------------------------
-
-async fn resolve_account_id(db: &PgPool, user_id: Uuid, requested: Option<&str>) -> Result<String> {
+// Resolve account_id from user_id and an optional query parameter.
+async fn resolveAccountId(db: &PgPool, user_id: Uuid, requested: Option<&str>) -> Result<String> {
     let verified: Vec<String> = sqlx::query_scalar(
         "SELECT account_id FROM linked_accounts WHERE user_id = $1 AND verification_status = 'verified'",
     )
@@ -214,18 +194,14 @@ async fn resolve_account_id(db: &PgPool, user_id: Uuid, requested: Option<&str>)
     )))
 }
 
-// ---------------------------------------------------------------------------
-// Helper: INSERT a new character row
-// ---------------------------------------------------------------------------
-
-async fn insert_character(
+async fn insertCharacter(
     tx: &mut Transaction<'_, Postgres>,
     account_id: &str,
     c: &VeteranCharacter,
 ) -> Result<()> {
     let empty = serde_json::Value::Array(vec![]);
-    let register_time = c.register_time.as_deref().and_then(parse_game_time);
-    let create_time = c.create_time.as_deref().and_then(parse_game_time);
+    let register_time = c.register_time.as_deref().and_then(parseGameTime);
+    let create_time = c.create_time.as_deref().and_then(parseGameTime);
 
     sqlx::query(
         r#"
@@ -306,18 +282,14 @@ async fn insert_character(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Helper: UPDATE all uploaded fields on an existing character row
-// ---------------------------------------------------------------------------
-
-async fn update_character(
+async fn updateCharacter(
     tx: &mut Transaction<'_, Postgres>,
     account_id: &str,
     c: &VeteranCharacter,
 ) -> Result<()> {
     let empty = serde_json::Value::Array(vec![]);
-    let register_time = c.register_time.as_deref().and_then(parse_game_time);
-    let create_time = c.create_time.as_deref().and_then(parse_game_time);
+    let register_time = c.register_time.as_deref().and_then(parseGameTime);
+    let create_time = c.create_time.as_deref().and_then(parseGameTime);
 
     sqlx::query(
         r#"
@@ -387,4 +359,43 @@ async fn update_character(
     .await?;
 
     Ok(())
+}
+
+// Called under the account lock, so the combined limit includes concurrent uploads.
+fn reconcileIds(
+    existing: &HashSet<i64>,
+    uploaded: &HashSet<i64>,
+    append: bool,
+) -> Result<Vec<i64>> {
+    let count = if append {
+        existing.union(uploaded).count()
+    } else {
+        uploaded.len()
+    };
+    if count > MAX_VETERANS {
+        return Err(AppError::BadRequest(
+            "An account can have at most 512 veterans.".into(),
+        ));
+    }
+    Ok(if append {
+        vec![]
+    } else {
+        existing.difference(uploaded).copied().collect()
+    })
+}
+
+#[cfg(test)]
+mod append_tests {
+    use super::*;
+
+    #[test]
+    fn appendingKeepsExistingVeteransAndEnforcesTheCombinedLimit() {
+        let existing = HashSet::from([1, 2]);
+        let incoming = HashSet::from([2, 3]);
+        assert!(reconcileIds(&existing, &incoming, true).unwrap().is_empty());
+        assert_eq!(reconcileIds(&existing, &incoming, false).unwrap(), vec![1]);
+        let full = (1..=512).collect();
+        assert!(reconcileIds(&full, &HashSet::from([512]), true).is_ok());
+        assert!(reconcileIds(&full, &HashSet::from([513]), true).is_err());
+    }
 }
