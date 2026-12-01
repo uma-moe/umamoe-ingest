@@ -43,6 +43,9 @@ pub enum SyncCategory {
     TrainingRuns,
     Replays,
     ProfileLive,
+    LohResults,
+    Events,
+    AnonAggregates,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +58,8 @@ pub struct CompanionSyncPrefs {
     pub sync_training_runs: bool,
     pub sync_replays: bool,
     pub sync_profile_live: bool,
+    pub sync_loh_results: bool,
+    pub sync_events: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -243,4 +248,182 @@ pub struct RaceReplayIngestRequest {
 
 fn defaultRaceKind() -> String {
     "cm".to_string()
+}
+
+fn defaultRegion() -> String {
+    "global".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LohPastResultInput {
+    pub heroes_id: i32,
+    pub league_rank: i32,
+    pub league_score: i32,
+    #[serde(default)]
+    pub is_finalist: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LohCharaStatInput {
+    pub trained_chara_id: i64,
+    pub card_id: Option<i32>,
+    pub running_style: Option<i16>,
+    #[serde(default)]
+    pub rank_count_1: i32,
+    #[serde(default)]
+    pub rank_count_2: i32,
+    #[serde(default)]
+    pub rank_count_3: i32,
+    #[serde(default)]
+    pub rank_count_unplaced: i32,
+    #[serde(default = "defaultJsonArray")]
+    pub race_history_array: serde_json::Value,
+    #[serde(default = "defaultJsonObject")]
+    pub trained_chara_json: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LohResultIngestRequest {
+    pub heroes_id: i32,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    pub stage: Option<i16>,
+    pub stage_step: Option<i16>,
+    pub league_rank: Option<i32>,
+    #[serde(default)]
+    pub league_score: i32,
+    pub ranking: Option<i32>,
+    pub perfect_league_score: Option<i32>,
+    #[serde(default)]
+    pub is_finalist: bool,
+    pub hero_gauge: Option<i32>,
+    pub hero_skill_id: Option<i32>,
+    pub honor_chara_id: Option<i32>,
+    pub team_name: Option<String>,
+    #[serde(default = "defaultJsonObject")]
+    pub own_team_info: serde_json::Value,
+    #[serde(default = "defaultJsonObject")]
+    pub final_info: serde_json::Value,
+    #[serde(default)]
+    pub chara_stats: Vec<LohCharaStatInput>,
+    #[serde(default)]
+    pub past_results: Vec<LohPastResultInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LohBorderInput {
+    pub ranking_range_id: i32,
+    pub league_score: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LohRankingEntryInput {
+    pub rank: i32,
+    pub league_score: i32,
+    pub viewer_id: i64,
+    #[serde(default)]
+    pub snapshot_id: i64,
+    pub team_name: Option<String>,
+    pub leader_chara_id: Option<i32>,
+    pub leader_chara_dress_id: Option<i32>,
+    #[serde(default = "defaultJsonArray")]
+    pub team_member_array: serde_json::Value,
+    #[serde(default = "defaultJsonObject")]
+    pub honor_data: serde_json::Value,
+    #[serde(default = "defaultJsonArray")]
+    pub inspected_charas_json: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LohRankingsIngestRequest {
+    pub heroes_id: i32,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    #[serde(default)]
+    pub borders: Vec<LohBorderInput>,
+    #[serde(default)]
+    pub ranking_entries: Vec<LohRankingEntryInput>,
+    pub observed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TtBorderLineInput {
+    #[serde(default)]
+    pub promotion_rank: i32,
+    #[serde(default)]
+    pub keep_rank: i32,
+    #[serde(default)]
+    pub demotion_rank: i32,
+    #[serde(default)]
+    pub promotion_point: i32,
+    #[serde(default)]
+    pub keep_point: i32,
+    #[serde(default)]
+    pub demotion_point: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TtCutoffIngestRequest {
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    pub term_id: i32,
+    pub team_class: i16,
+    pub border_line: TtBorderLineInput,
+    pub observed_rank: Option<i32>,
+    pub best_point: Option<i32>,
+    pub observed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CmCharaStatInput {
+    pub trained_chara_id: i64,
+    pub card_id: Option<i32>,
+    #[serde(default)]
+    pub race_count: i32,
+    #[serde(default)]
+    pub win_count: i32,
+    #[serde(default)]
+    pub second_count: i32,
+    #[serde(default)]
+    pub third_count: i32,
+    #[serde(default = "defaultJsonArray")]
+    pub history_json: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CmCharaStatsIngestRequest {
+    pub cm_id: i32,
+    pub stats: Vec<CmCharaStatInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventRankingSnapshotInput {
+    #[serde(default = "defaultBoardKey")]
+    pub board_key: String,
+    pub viewer_id: i64,
+    pub rank: i32,
+    #[serde(default)]
+    pub score: i64,
+    #[serde(default = "defaultJsonObject")]
+    pub payload_json: serde_json::Value,
+}
+
+fn defaultBoardKey() -> String {
+    "overall".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventRecordIngestRequest {
+    pub event_type: String,
+    pub event_id: i32,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    pub score: Option<i64>,
+    pub rank: Option<i32>,
+    pub win_count: Option<i32>,
+    pub clear_count: Option<i32>,
+    #[serde(default = "defaultJsonObject")]
+    pub details_json: serde_json::Value,
+    #[serde(default)]
+    pub ranking_snapshots: Vec<EventRankingSnapshotInput>,
 }

@@ -27,6 +27,11 @@ pub fn createRouter(state: AppState) -> Router {
         .route("/ingest/training-run", post(companion::trainingRun))
         .route("/ingest/race-replay", post(companion::raceReplay))
         .route("/ingest/companion/heartbeat", post(companion::heartbeat))
+        .route("/ingest/loh-result", post(companion::lohResult))
+        .route("/ingest/loh-rankings", post(companion::lohRankings))
+        .route("/ingest/tt-cutoff", post(companion::ttCutoff))
+        .route("/ingest/cm-chara-stats", post(companion::cmCharaStats))
+        .route("/ingest/event-record", post(companion::eventRecord))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::requireAuth,
@@ -91,6 +96,11 @@ mod tests {
             "/ingest/training-run",
             "/ingest/race-replay",
             "/ingest/companion/heartbeat",
+            "/ingest/loh-result",
+            "/ingest/loh-rankings",
+            "/ingest/tt-cutoff",
+            "/ingest/cm-chara-stats",
+            "/ingest/event-record",
         ] {
             let response = app
                 .clone()

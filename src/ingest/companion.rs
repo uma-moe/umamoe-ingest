@@ -1,16 +1,18 @@
 use std::collections::HashSet;
 
-use chrono::Utc;
+use chrono::{DateTime, Timelike, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::ingest::{isSyncEnabled, lockAccountIngest, resolveAccountId, AppError, Result};
 use crate::r2::{gzipBytes, R2Client};
 use crate::types::companion::{
-    AchievementsIngestRequest, CmResultIngestRequest, CompanionIngestResponse, CompanionSyncPrefs,
-    GachaPullsIngestRequest, HeartbeatResponse, ProfileIngestRequest, RaceReplayIngestRequest,
-    RunMode, SupportRosterIngestRequest, SyncCategory, TrainingRunIngestRequest,
-    MAX_ACHIEVEMENTS_BATCH, MAX_GACHA_PULLS_BATCH, MAX_ROSTER_CARDS,
+    AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
+    CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest,
+    GachaPullsIngestRequest, HeartbeatResponse, LohResultIngestRequest, LohRankingsIngestRequest,
+    ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
+    SyncCategory, TrainingRunIngestRequest, TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH,
+    MAX_GACHA_PULLS_BATCH, MAX_ROSTER_CARDS,
 };
 
 fn skippedResponse(category: &str) -> CompanionIngestResponse {
@@ -723,6 +725,8 @@ pub async fn getHeartbeat(
         sync_training_runs: bool,
         sync_replays: bool,
         sync_profile_live: bool,
+        sync_loh_results: bool,
+        sync_events: bool,
         allow_anon_aggregates: bool,
         updated_at: chrono::DateTime<Utc>,
     }
@@ -731,7 +735,7 @@ pub async fn getHeartbeat(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,
@@ -750,6 +754,8 @@ pub async fn getHeartbeat(
             sync_training_runs: r.sync_training_runs,
             sync_replays: r.sync_replays,
             sync_profile_live: r.sync_profile_live,
+            sync_loh_results: r.sync_loh_results,
+            sync_events: r.sync_events,
             allow_anon_aggregates: r.allow_anon_aggregates,
             updated_at: r.updated_at,
         },
@@ -762,6 +768,8 @@ pub async fn getHeartbeat(
             sync_training_runs: true,
             sync_replays: true,
             sync_profile_live: true,
+            sync_loh_results: true,
+            sync_events: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         },
@@ -771,6 +779,589 @@ pub async fn getHeartbeat(
         account_id,
         server_time: Utc::now(),
         prefs,
+    })
+}
+
+fn normalizeRegion(raw: &str) -> Result<String> {
+    let val = raw.trim().to_ascii_lowercase();
+    match val.as_str() {
+        "" => Ok("global".to_string()),
+        "global" | "jp" => Ok(val),
+        _ => Err(AppError::BadRequest("region must be 'global' or 'jp'".into())),
+    }
+}
+
+fn truncateHour(ts: DateTime<Utc>) -> DateTime<Utc> {
+    ts.with_minute(0)
+        .and_then(|t| t.with_second(0))
+        .and_then(|t| t.with_nanosecond(0))
+        .unwrap_or(ts)
+}
+
+pub fn estimateTtClassPlayers(
+    region: &str,
+    team_class: i16,
+    promotion_rank: i32,
+    keep_rank: i32,
+    demotion_rank: i32,
+    observed_rank: Option<i32>,
+) -> Option<i64> {
+    let (up_pct, down_pct) = match (region, team_class) {
+        (_, 1) => (100u32, 0u32),
+        (_, 2) => (90, 0),
+        (_, 3) => (80, 0),
+        (_, 4) => (60, 15),
+        ("jp", 5) => (28, 30),
+        (_, 5) => (30, 30),
+        ("jp", 6) => (0, 57),
+        (_, 6) => (0, 60),
+        _ => return None,
+    };
+
+    let mut estimates = Vec::new();
+    if up_pct > 0 && promotion_rank > 0 {
+        estimates.push(((promotion_rank as f64) / (up_pct as f64 / 100.0)).round() as i64);
+    }
+    if down_pct > 0 && keep_rank > 0 {
+        let keep_pct = 100 - down_pct;
+        if keep_pct > 0 {
+            estimates.push(((keep_rank as f64) / (keep_pct as f64 / 100.0)).round() as i64);
+        }
+    }
+
+    let floor = [
+        observed_rank.unwrap_or(0),
+        promotion_rank,
+        keep_rank,
+        demotion_rank,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0)
+    .max(0) as i64;
+
+    if estimates.is_empty() {
+        (floor > 0).then_some(floor)
+    } else {
+        let avg = (estimates.iter().sum::<i64>() as f64 / estimates.len() as f64).round() as i64;
+        Some(avg.max(floor))
+    }
+}
+
+pub async fn ingestLohResult(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: LohResultIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    let region = normalizeRegion(&req.region)?;
+    let account_id = resolveAccountId(db, user_id, requested_account).await?;
+    if !isSyncEnabled(db, &account_id, SyncCategory::LohResults).await? {
+        return Ok(skippedResponse("loh_results"));
+    }
+
+    let mut tx = db.begin().await?;
+    lockAccountIngest(&mut tx, &account_id).await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO trainer_loh_results (
+            account_id, heroes_id, region, stage, stage_step, league_rank,
+            league_score, ranking, perfect_league_score, is_finalist,
+            hero_gauge, hero_skill_id, honor_chara_id, team_name,
+            own_team_json, final_info_json, updated_at
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6,
+            $7, $8, $9, $10,
+            $11, $12, $13, $14,
+            $15, $16, NOW()
+        )
+        ON CONFLICT (account_id, heroes_id) DO UPDATE SET
+            region = EXCLUDED.region,
+            stage = COALESCE(EXCLUDED.stage, trainer_loh_results.stage),
+            stage_step = COALESCE(EXCLUDED.stage_step, trainer_loh_results.stage_step),
+            league_rank = COALESCE(EXCLUDED.league_rank, trainer_loh_results.league_rank),
+            league_score = GREATEST(trainer_loh_results.league_score, EXCLUDED.league_score),
+            ranking = COALESCE(EXCLUDED.ranking, trainer_loh_results.ranking),
+            perfect_league_score = COALESCE(EXCLUDED.perfect_league_score, trainer_loh_results.perfect_league_score),
+            is_finalist = trainer_loh_results.is_finalist OR EXCLUDED.is_finalist,
+            hero_gauge = COALESCE(EXCLUDED.hero_gauge, trainer_loh_results.hero_gauge),
+            hero_skill_id = COALESCE(EXCLUDED.hero_skill_id, trainer_loh_results.hero_skill_id),
+            honor_chara_id = COALESCE(EXCLUDED.honor_chara_id, trainer_loh_results.honor_chara_id),
+            team_name = COALESCE(EXCLUDED.team_name, trainer_loh_results.team_name),
+            own_team_json = EXCLUDED.own_team_json,
+            final_info_json = EXCLUDED.final_info_json,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(&account_id)
+    .bind(req.heroes_id)
+    .bind(&region)
+    .bind(req.stage)
+    .bind(req.stage_step)
+    .bind(req.league_rank)
+    .bind(req.league_score)
+    .bind(req.ranking)
+    .bind(req.perfect_league_score)
+    .bind(req.is_finalist)
+    .bind(req.hero_gauge)
+    .bind(req.hero_skill_id)
+    .bind(req.honor_chara_id)
+    .bind(&req.team_name)
+    .bind(&req.own_team_info)
+    .bind(&req.final_info)
+    .execute(&mut *tx)
+    .await?;
+
+    let mut written = 1i64;
+    for past in &req.past_results {
+        sqlx::query(
+            r#"
+            INSERT INTO trainer_loh_results (
+                account_id, heroes_id, region, league_rank, league_score, is_finalist, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, NOW())
+            ON CONFLICT (account_id, heroes_id) DO UPDATE SET
+                league_rank = COALESCE(EXCLUDED.league_rank, trainer_loh_results.league_rank),
+                league_score = GREATEST(trainer_loh_results.league_score, EXCLUDED.league_score),
+                is_finalist = trainer_loh_results.is_finalist OR EXCLUDED.is_finalist,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&account_id)
+        .bind(past.heroes_id)
+        .bind(&region)
+        .bind(past.league_rank)
+        .bind(past.league_score)
+        .bind(past.is_finalist)
+        .execute(&mut *tx)
+        .await?;
+        written += 1;
+    }
+
+    for chara in &req.chara_stats {
+        sqlx::query(
+            r#"
+            INSERT INTO trainer_loh_chara_stats (
+                account_id, heroes_id, trained_chara_id, card_id, running_style,
+                rank_count_1, rank_count_2, rank_count_3, rank_count_unplaced,
+                race_history_json, trained_chara_json, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+            ON CONFLICT (account_id, heroes_id, trained_chara_id) DO UPDATE SET
+                card_id = COALESCE(EXCLUDED.card_id, trainer_loh_chara_stats.card_id),
+                running_style = COALESCE(EXCLUDED.running_style, trainer_loh_chara_stats.running_style),
+                rank_count_1 = EXCLUDED.rank_count_1,
+                rank_count_2 = EXCLUDED.rank_count_2,
+                rank_count_3 = EXCLUDED.rank_count_3,
+                rank_count_unplaced = EXCLUDED.rank_count_unplaced,
+                race_history_json = EXCLUDED.race_history_json,
+                trained_chara_json = EXCLUDED.trained_chara_json,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&account_id)
+        .bind(req.heroes_id)
+        .bind(chara.trained_chara_id)
+        .bind(chara.card_id)
+        .bind(chara.running_style)
+        .bind(chara.rank_count_1)
+        .bind(chara.rank_count_2)
+        .bind(chara.rank_count_3)
+        .bind(chara.rank_count_unplaced)
+        .bind(&chara.race_history_array)
+        .bind(&chara.trained_chara_json)
+        .execute(&mut *tx)
+        .await?;
+        written += 1;
+    }
+
+    tx.commit().await?;
+
+    Ok(CompanionIngestResponse {
+        status: "ok",
+        skipped: false,
+        reason: None,
+        inserted: written,
+        updated: 0,
+        deleted: 0,
+        total: written,
+        id: None,
+        r2_key: None,
+    })
+}
+
+pub async fn ingestLohRankings(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: LohRankingsIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    if req.borders.is_empty() && req.ranking_entries.is_empty() {
+        return Err(AppError::BadRequest(
+            "LoH rankings upload must contain borders or ranking_entries".into(),
+        ));
+    }
+    let region = normalizeRegion(&req.region)?;
+    let account_id = resolveAccountId(db, user_id, requested_account).await?;
+    if !isSyncEnabled(db, &account_id, SyncCategory::AnonAggregates).await? {
+        return Ok(skippedResponse("anon_aggregates"));
+    }
+
+    let observed_at = req.observed_at.unwrap_or_else(Utc::now);
+    let bucket = truncateHour(observed_at);
+
+    let mut tx = db.begin().await?;
+    let mut inserted = 0i64;
+
+    for border in &req.borders {
+        sqlx::query(
+            r#"
+            INSERT INTO loh_ranking_borders (
+                region, heroes_id, ranking_range_id, observed_bucket,
+                league_score, sample_count, observed_at
+            ) VALUES ($1, $2, $3, $4, $5, 1, $6)
+            ON CONFLICT (region, heroes_id, ranking_range_id, observed_bucket) DO UPDATE SET
+                league_score = GREATEST(loh_ranking_borders.league_score, EXCLUDED.league_score),
+                sample_count = loh_ranking_borders.sample_count + 1,
+                observed_at = GREATEST(loh_ranking_borders.observed_at, EXCLUDED.observed_at)
+            "#,
+        )
+        .bind(&region)
+        .bind(req.heroes_id)
+        .bind(border.ranking_range_id)
+        .bind(bucket)
+        .bind(border.league_score)
+        .bind(observed_at)
+        .execute(&mut *tx)
+        .await?;
+        inserted += 1;
+    }
+
+    for entry in &req.ranking_entries {
+        sqlx::query(
+            r#"
+            INSERT INTO loh_ranking_entries (
+                region, heroes_id, viewer_id, snapshot_id, rank, league_score,
+                team_name, leader_chara_id, leader_chara_dress_id,
+                team_member_array, honor_data, inspected_charas_json, observed_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ON CONFLICT (region, heroes_id, viewer_id, snapshot_id) DO UPDATE SET
+                rank = EXCLUDED.rank,
+                league_score = GREATEST(loh_ranking_entries.league_score, EXCLUDED.league_score),
+                team_name = COALESCE(EXCLUDED.team_name, loh_ranking_entries.team_name),
+                leader_chara_id = COALESCE(EXCLUDED.leader_chara_id, loh_ranking_entries.leader_chara_id),
+                leader_chara_dress_id = COALESCE(EXCLUDED.leader_chara_dress_id, loh_ranking_entries.leader_chara_dress_id),
+                team_member_array = EXCLUDED.team_member_array,
+                honor_data = EXCLUDED.honor_data,
+                inspected_charas_json = CASE
+                    WHEN jsonb_array_length(EXCLUDED.inspected_charas_json) > 0
+                    THEN EXCLUDED.inspected_charas_json
+                    ELSE loh_ranking_entries.inspected_charas_json
+                END,
+                observed_at = GREATEST(loh_ranking_entries.observed_at, EXCLUDED.observed_at)
+            "#,
+        )
+        .bind(&region)
+        .bind(req.heroes_id)
+        .bind(entry.viewer_id)
+        .bind(entry.snapshot_id)
+        .bind(entry.rank)
+        .bind(entry.league_score)
+        .bind(&entry.team_name)
+        .bind(entry.leader_chara_id)
+        .bind(entry.leader_chara_dress_id)
+        .bind(&entry.team_member_array)
+        .bind(&entry.honor_data)
+        .bind(&entry.inspected_charas_json)
+        .bind(observed_at)
+        .execute(&mut *tx)
+        .await?;
+        inserted += 1;
+    }
+
+    tx.commit().await?;
+
+    Ok(CompanionIngestResponse {
+        status: "ok",
+        skipped: false,
+        reason: None,
+        inserted,
+        updated: 0,
+        deleted: 0,
+        total: inserted,
+        id: None,
+        r2_key: None,
+    })
+}
+
+pub async fn ingestTtCutoff(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: TtCutoffIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    if !(1..=6).contains(&req.team_class) {
+        return Err(AppError::BadRequest(
+            "team_class must be between 1 and 6".into(),
+        ));
+    }
+    let region = normalizeRegion(&req.region)?;
+    let account_id = resolveAccountId(db, user_id, requested_account).await?;
+    if !isSyncEnabled(db, &account_id, SyncCategory::AnonAggregates).await? {
+        return Ok(skippedResponse("anon_aggregates"));
+    }
+
+    let observed_at = req.observed_at.unwrap_or_else(Utc::now);
+    let bucket = truncateHour(observed_at);
+    let b = &req.border_line;
+    let max_observed_rank = [
+        req.observed_rank.unwrap_or(0),
+        b.promotion_rank,
+        b.keep_rank,
+        b.demotion_rank,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0)
+    .max(0);
+
+    let estimated = estimateTtClassPlayers(
+        &region,
+        req.team_class,
+        b.promotion_rank,
+        b.keep_rank,
+        b.demotion_rank,
+        Some(max_observed_rank),
+    );
+
+    sqlx::query(
+        r#"
+        INSERT INTO tt_cutoff_snapshots (
+            region, term_id, team_class, observed_bucket,
+            promotion_rank, keep_rank, demotion_rank,
+            promotion_point, keep_point, demotion_point,
+            max_observed_rank, estimated_class_players, sample_count, observed_at
+        ) VALUES (
+            $1, $2, $3, $4,
+            $5, $6, $7,
+            $8, $9, $10,
+            $11, $12, 1, $13
+        )
+        ON CONFLICT (region, term_id, team_class, observed_bucket) DO UPDATE SET
+            promotion_rank = CASE WHEN EXCLUDED.promotion_rank > 0 THEN EXCLUDED.promotion_rank ELSE tt_cutoff_snapshots.promotion_rank END,
+            keep_rank = CASE WHEN EXCLUDED.keep_rank > 0 THEN EXCLUDED.keep_rank ELSE tt_cutoff_snapshots.keep_rank END,
+            demotion_rank = CASE WHEN EXCLUDED.demotion_rank > 0 THEN EXCLUDED.demotion_rank ELSE tt_cutoff_snapshots.demotion_rank END,
+            promotion_point = CASE WHEN EXCLUDED.promotion_point > 0 THEN EXCLUDED.promotion_point ELSE tt_cutoff_snapshots.promotion_point END,
+            keep_point = CASE WHEN EXCLUDED.keep_point > 0 THEN EXCLUDED.keep_point ELSE tt_cutoff_snapshots.keep_point END,
+            demotion_point = CASE WHEN EXCLUDED.demotion_point > 0 THEN EXCLUDED.demotion_point ELSE tt_cutoff_snapshots.demotion_point END,
+            max_observed_rank = GREATEST(tt_cutoff_snapshots.max_observed_rank, EXCLUDED.max_observed_rank),
+            estimated_class_players = COALESCE(
+                GREATEST(
+                    COALESCE(EXCLUDED.estimated_class_players, 0),
+                    GREATEST(tt_cutoff_snapshots.max_observed_rank, EXCLUDED.max_observed_rank)
+                ),
+                tt_cutoff_snapshots.estimated_class_players
+            ),
+            sample_count = tt_cutoff_snapshots.sample_count + 1,
+            observed_at = GREATEST(tt_cutoff_snapshots.observed_at, EXCLUDED.observed_at)
+        "#,
+    )
+    .bind(&region)
+    .bind(req.term_id)
+    .bind(req.team_class)
+    .bind(bucket)
+    .bind(b.promotion_rank)
+    .bind(b.keep_rank)
+    .bind(b.demotion_rank)
+    .bind(b.promotion_point)
+    .bind(b.keep_point)
+    .bind(b.demotion_point)
+    .bind(max_observed_rank)
+    .bind(estimated)
+    .bind(observed_at)
+    .execute(db)
+    .await?;
+
+    Ok(CompanionIngestResponse {
+        status: "ok",
+        skipped: false,
+        reason: None,
+        inserted: 1,
+        updated: 0,
+        deleted: 0,
+        total: estimated.unwrap_or(0),
+        id: None,
+        r2_key: None,
+    })
+}
+
+pub async fn ingestCmCharaStats(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: CmCharaStatsIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    if req.stats.is_empty() {
+        return Err(AppError::BadRequest(
+            "CM character stats list must not be empty".into(),
+        ));
+    }
+
+    let account_id = resolveAccountId(db, user_id, requested_account).await?;
+    if !isSyncEnabled(db, &account_id, SyncCategory::CmResults).await? {
+        return Ok(skippedResponse("cm_results"));
+    }
+
+    let mut tx = db.begin().await?;
+    lockAccountIngest(&mut tx, &account_id).await?;
+
+    for stat in &req.stats {
+        sqlx::query(
+            r#"
+            INSERT INTO trainer_cm_chara_stats (
+                account_id, cm_id, trained_chara_id, card_id,
+                race_count, win_count, second_count, third_count, history_json, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+            ON CONFLICT (account_id, cm_id, trained_chara_id) DO UPDATE SET
+                card_id = COALESCE(EXCLUDED.card_id, trainer_cm_chara_stats.card_id),
+                race_count = EXCLUDED.race_count,
+                win_count = EXCLUDED.win_count,
+                second_count = EXCLUDED.second_count,
+                third_count = EXCLUDED.third_count,
+                history_json = EXCLUDED.history_json,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&account_id)
+        .bind(req.cm_id)
+        .bind(stat.trained_chara_id)
+        .bind(stat.card_id)
+        .bind(stat.race_count)
+        .bind(stat.win_count)
+        .bind(stat.second_count)
+        .bind(stat.third_count)
+        .bind(&stat.history_json)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    let count = req.stats.len() as i64;
+
+    Ok(CompanionIngestResponse {
+        status: "ok",
+        skipped: false,
+        reason: None,
+        inserted: count,
+        updated: 0,
+        deleted: 0,
+        total: count,
+        id: None,
+        r2_key: None,
+    })
+}
+
+pub async fn ingestEventRecord(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: EventRecordIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    if !matches!(
+        req.event_type.as_str(),
+        "training_challenge"
+            | "team_building"
+            | "ultimate_race"
+            | "challenge_match"
+            | "story_event"
+            | "collect_raid"
+            | "factor_research"
+            | "legend_race"
+    ) {
+        return Err(AppError::BadRequest(format!(
+            "Unsupported event_type '{}'",
+            req.event_type
+        )));
+    }
+
+    let region = normalizeRegion(&req.region)?;
+    let account_id = resolveAccountId(db, user_id, requested_account).await?;
+    if !isSyncEnabled(db, &account_id, SyncCategory::Events).await? {
+        return Ok(skippedResponse("events"));
+    }
+
+    let allow_anon = isSyncEnabled(db, &account_id, SyncCategory::AnonAggregates).await?;
+
+    let mut tx = db.begin().await?;
+    lockAccountIngest(&mut tx, &account_id).await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO trainer_event_records (
+            account_id, event_type, event_id, score, rank,
+            win_count, clear_count, details_json, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        ON CONFLICT (account_id, event_type, event_id) DO UPDATE SET
+            score = COALESCE(EXCLUDED.score, trainer_event_records.score),
+            rank = COALESCE(EXCLUDED.rank, trainer_event_records.rank),
+            win_count = COALESCE(EXCLUDED.win_count, trainer_event_records.win_count),
+            clear_count = COALESCE(EXCLUDED.clear_count, trainer_event_records.clear_count),
+            details_json = EXCLUDED.details_json,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&req.event_type)
+    .bind(req.event_id)
+    .bind(req.score)
+    .bind(req.rank)
+    .bind(req.win_count)
+    .bind(req.clear_count)
+    .bind(&req.details_json)
+    .execute(&mut *tx)
+    .await?;
+
+    let mut total = 1i64;
+    if allow_anon {
+        for snap in &req.ranking_snapshots {
+            sqlx::query(
+                r#"
+                INSERT INTO event_ranking_snapshots (
+                    region, event_type, event_id, board_key, viewer_id,
+                    rank, score, payload_json, observed_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+                ON CONFLICT (region, event_type, event_id, board_key, viewer_id) DO UPDATE SET
+                    rank = EXCLUDED.rank,
+                    score = EXCLUDED.score,
+                    payload_json = EXCLUDED.payload_json,
+                    observed_at = NOW()
+                "#,
+            )
+            .bind(&region)
+            .bind(&req.event_type)
+            .bind(req.event_id)
+            .bind(snap.board_key.trim())
+            .bind(snap.viewer_id)
+            .bind(snap.rank)
+            .bind(snap.score)
+            .bind(&snap.payload_json)
+            .execute(&mut *tx)
+            .await?;
+            total += 1;
+        }
+    }
+
+    tx.commit().await?;
+
+    Ok(CompanionIngestResponse {
+        status: "ok",
+        skipped: false,
+        reason: None,
+        inserted: total,
+        updated: 0,
+        deleted: 0,
+        total,
+        id: None,
+        r2_key: None,
     })
 }
 
@@ -817,5 +1408,22 @@ mod tests {
             Some(serde_json::json!({"turns": []}))
         ))
         .is_err());
+    }
+
+    #[test]
+    fn ttPlayerVolumeUsesExactGlobalAndJpRatios() {
+        assert_eq!(
+            estimateTtClassPlayers("global", 6, 0, 4000, 4001, Some(3500)),
+            Some(10_000)
+        );
+        assert_eq!(
+            estimateTtClassPlayers("jp", 6, 0, 4300, 4301, None),
+            Some(10_000)
+        );
+        assert_eq!(
+            estimateTtClassPlayers("global", 5, 3000, 7000, 7001, None),
+            Some(10_000)
+        );
+        assert_eq!(estimateTtClassPlayers("global", 7, 100, 100, 100, None), None);
     }
 }
