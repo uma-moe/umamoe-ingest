@@ -31,6 +31,8 @@ env:
   SHARED_NETWORK_NAME: umamoe-services
   PROD_SHARED_SERVICE_ALIAS: umamoe-ingest
   BETA_SHARED_SERVICE_ALIAS: umamoe-ingest-beta
+  R2_RUNS_BUCKET: umamoe-runs
+  R2_REPLAYS_BUCKET: umamoe-replays
 
 jobs:
   build:
@@ -161,16 +163,35 @@ jobs:
           AUTH_BACKEND_INTERNAL_BASE: ${{ env.BETA_AUTH_BACKEND_INTERNAL_BASE }}
           SHARED_NETWORK_NAME: ${{ env.SHARED_NETWORK_NAME }}
           SHARED_SERVICE_ALIAS: ${{ env.BETA_SHARED_SERVICE_ALIAS }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_COMPANION_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_COMPANION_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
 
           remote_archive="${REMOTE_IMAGE_DIR}/${ARCHIVE_NAME}"
+          local_companion_env="${{ runner.temp }}/${CONTAINER_NAME}-companion.env"
+          remote_companion_env="${REMOTE_IMAGE_DIR}/${CONTAINER_NAME}-companion.env"
+          trap 'rm -f "$local_companion_env"' EXIT
+
+          (umask 077; : > "$local_companion_env")
+          if [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            r2_endpoint="${R2_ENDPOINT:-https://745c47c02cb232e8db4d925315151b26.r2.cloudflarestorage.com}"
+            {
+              printf 'R2_ENDPOINT=%s\n' "$r2_endpoint"
+              printf 'R2_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'R2_RUNS_BUCKET=%s\n' "$R2_RUNS_BUCKET"
+              printf 'R2_REPLAYS_BUCKET=%s\n' "$R2_REPLAYS_BUCKET"
+            } >> "$local_companion_env"
+          fi
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR'"
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
+          rsync -az --chmod=F600 -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "$local_companion_env" "$DEPLOY_USER@$DEPLOY_HOST:$remote_companion_env"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
-            "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$HOST_PORT" "$ENV_FILE" "$AUTH_BACKEND_INTERNAL_BASE" "$SHARED_NETWORK_NAME" "$SHARED_SERVICE_ALIAS" <<'REMOTE_SCRIPT'
+            "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$HOST_PORT" "$ENV_FILE" "$AUTH_BACKEND_INTERNAL_BASE" "$SHARED_NETWORK_NAME" "$SHARED_SERVICE_ALIAS" "$remote_companion_env" <<'REMOTE_SCRIPT'
           set -euo pipefail
 
           archive="$1"
@@ -182,6 +203,8 @@ jobs:
           auth_backend_internal_base="$7"
           shared_network_name="$8"
           shared_service_alias="$9"
+          companion_env_file="${10:-}"
+          trap 'rm -f "$companion_env_file"' EXIT
 
           if [ ! -f "$env_file" ]; then
             echo "Missing container env file: $env_file" >&2
@@ -192,18 +215,24 @@ jobs:
           docker network create "$shared_network_name" >/dev/null 2>&1 || true
 
           docker rm -f "$container_name" >/dev/null 2>&1 || true
-          docker run -d \
-            --name "$container_name" \
-            --restart unless-stopped \
-            --network "$shared_network_name" \
-            --network-alias "$shared_service_alias" \
-            --add-host host.docker.internal:host-gateway \
-            --env-file "$env_file" \
-            -e HOST=0.0.0.0 \
-            -e PORT="$app_port" \
-            -e AUTH_BACKEND_INTERNAL_BASE="$auth_backend_internal_base" \
-            -p "127.0.0.1:${host_port}:${app_port}" \
-            "$image_tag"
+          docker_args=(
+            -d
+            --name "$container_name"
+            --restart unless-stopped
+            --network "$shared_network_name"
+            --network-alias "$shared_service_alias"
+            --add-host host.docker.internal:host-gateway
+            --env-file "$env_file"
+            -e HOST=0.0.0.0
+            -e PORT="$app_port"
+            -e AUTH_BACKEND_INTERNAL_BASE="$auth_backend_internal_base"
+            -p "127.0.0.1:${host_port}:${app_port}"
+          )
+          if [ -n "$companion_env_file" ] && [ -s "$companion_env_file" ]; then
+            docker_args+=(--env-file "$companion_env_file")
+          fi
+          docker run "${docker_args[@]}" "$image_tag"
+          rm -f "$companion_env_file"
 
           for _ in $(seq 1 60); do
             running="$(docker inspect --format '{{.State.Running}}' "$container_name" 2>/dev/null || true)"
@@ -307,16 +336,35 @@ jobs:
           AUTH_BACKEND_INTERNAL_BASE: ${{ env.PROD_AUTH_BACKEND_INTERNAL_BASE }}
           SHARED_NETWORK_NAME: ${{ env.SHARED_NETWORK_NAME }}
           SHARED_SERVICE_ALIAS: ${{ env.PROD_SHARED_SERVICE_ALIAS }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_COMPANION_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_COMPANION_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
 
           remote_archive="${REMOTE_IMAGE_DIR}/${ARCHIVE_NAME}"
+          local_companion_env="${{ runner.temp }}/${CONTAINER_NAME}-companion.env"
+          remote_companion_env="${REMOTE_IMAGE_DIR}/${CONTAINER_NAME}-companion.env"
+          trap 'rm -f "$local_companion_env"' EXIT
+
+          (umask 077; : > "$local_companion_env")
+          if [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            r2_endpoint="${R2_ENDPOINT:-https://745c47c02cb232e8db4d925315151b26.r2.cloudflarestorage.com}"
+            {
+              printf 'R2_ENDPOINT=%s\n' "$r2_endpoint"
+              printf 'R2_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'R2_RUNS_BUCKET=%s\n' "$R2_RUNS_BUCKET"
+              printf 'R2_REPLAYS_BUCKET=%s\n' "$R2_REPLAYS_BUCKET"
+            } >> "$local_companion_env"
+          fi
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR'"
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
+          rsync -az --chmod=F600 -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "$local_companion_env" "$DEPLOY_USER@$DEPLOY_HOST:$remote_companion_env"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
-            "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$HOST_PORT" "$ENV_FILE" "$AUTH_BACKEND_INTERNAL_BASE" "$SHARED_NETWORK_NAME" "$SHARED_SERVICE_ALIAS" <<'REMOTE_SCRIPT'
+            "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$HOST_PORT" "$ENV_FILE" "$AUTH_BACKEND_INTERNAL_BASE" "$SHARED_NETWORK_NAME" "$SHARED_SERVICE_ALIAS" "$remote_companion_env" <<'REMOTE_SCRIPT'
           set -euo pipefail
 
           archive="$1"
@@ -328,6 +376,8 @@ jobs:
           auth_backend_internal_base="$7"
           shared_network_name="$8"
           shared_service_alias="$9"
+          companion_env_file="${10:-}"
+          trap 'rm -f "$companion_env_file"' EXIT
 
           if [ ! -f "$env_file" ]; then
             echo "Missing container env file: $env_file" >&2
@@ -338,18 +388,24 @@ jobs:
           docker network create "$shared_network_name" >/dev/null 2>&1 || true
 
           docker rm -f "$container_name" >/dev/null 2>&1 || true
-          docker run -d \
-            --name "$container_name" \
-            --restart unless-stopped \
-            --network "$shared_network_name" \
-            --network-alias "$shared_service_alias" \
-            --add-host host.docker.internal:host-gateway \
-            --env-file "$env_file" \
-            -e HOST=0.0.0.0 \
-            -e PORT="$app_port" \
-            -e AUTH_BACKEND_INTERNAL_BASE="$auth_backend_internal_base" \
-            -p "127.0.0.1:${host_port}:${app_port}" \
-            "$image_tag"
+          docker_args=(
+            -d
+            --name "$container_name"
+            --restart unless-stopped
+            --network "$shared_network_name"
+            --network-alias "$shared_service_alias"
+            --add-host host.docker.internal:host-gateway
+            --env-file "$env_file"
+            -e HOST=0.0.0.0
+            -e PORT="$app_port"
+            -e AUTH_BACKEND_INTERNAL_BASE="$auth_backend_internal_base"
+            -p "127.0.0.1:${host_port}:${app_port}"
+          )
+          if [ -n "$companion_env_file" ] && [ -s "$companion_env_file" ]; then
+            docker_args+=(--env-file "$companion_env_file")
+          fi
+          docker run "${docker_args[@]}" "$image_tag"
+          rm -f "$companion_env_file"
 
           for _ in $(seq 1 60); do
             running="$(docker inspect --format '{{.State.Running}}' "$container_name" 2>/dev/null || true)"
