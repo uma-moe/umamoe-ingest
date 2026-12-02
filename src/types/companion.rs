@@ -78,6 +78,10 @@ pub struct CompanionIngestResponse {
     pub id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r2_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r2_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r2_turns_prefix: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -207,13 +211,22 @@ pub enum RunMode {
     Independent,
 }
 
+fn defaultManualMode() -> RunMode {
+    RunMode::Manual
+}
+
 #[derive(Debug, Deserialize)]
 pub struct TrainingRunIngestRequest {
     pub run_id: Option<Uuid>,
     pub trained_chara_id: Option<i64>,
     pub card_id: Option<i32>,
     pub scenario_id: i32,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
     pub run_mode: RunMode,
+    pub status: Option<String>,
+    pub turn_count: Option<i32>,
+    pub last_turn: Option<i32>,
     pub rank_score: Option<i64>,
     pub luck_score: Option<f64>,
     #[serde(default)]
@@ -231,6 +244,35 @@ pub struct TrainingRunIngestRequest {
     pub turn_log: Option<serde_json::Value>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrainingTurnInput {
+    pub turn: i32,
+    pub capture_id: Option<String>,
+    pub captured_at: Option<DateTime<Utc>>,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrainingRunTurnsIngestRequest {
+    pub run_id: Uuid,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    pub scenario_id: i32,
+    pub card_id: Option<i32>,
+    #[serde(default = "defaultManualMode")]
+    pub run_mode: RunMode,
+    pub final_stats: Option<serde_json::Value>,
+    pub deck: Option<serde_json::Value>,
+    pub summary_metrics: Option<serde_json::Value>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub turn: Option<i32>,
+    pub capture_id: Option<String>,
+    pub captured_at: Option<DateTime<Utc>>,
+    pub payload: Option<serde_json::Value>,
+    #[serde(default)]
+    pub turns: Vec<TrainingTurnInput>,
 }
 
 #[derive(Debug, Deserialize)]

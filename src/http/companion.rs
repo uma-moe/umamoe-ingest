@@ -12,7 +12,7 @@ use crate::types::companion::{
     CompanionIngestResponse, EventRecordIngestRequest, GachaPullsIngestRequest, HeartbeatResponse,
     LohRankingsIngestRequest, LohResultIngestRequest, ProfileIngestRequest,
     RaceReplayIngestRequest, SupportRosterIngestRequest, TrainingRunIngestRequest,
-    TtCutoffIngestRequest,
+    TrainingRunTurnsIngestRequest, TtCutoffIngestRequest,
 };
 
 use super::{
@@ -121,6 +121,25 @@ pub async fn trainingRun(
 ) -> Result<Json<CompanionIngestResponse>> {
     let req: TrainingRunIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
     companion::ingestTrainingRun(
+        &state.db,
+        state.r2.as_deref(),
+        authenticated.user_id,
+        params.account_id.as_deref(),
+        req,
+    )
+    .await
+    .map(Json)
+}
+
+pub async fn trainingRunTurn(
+    State(state): State<AppState>,
+    Query(params): Query<CompanionQueryParams>,
+    headers: HeaderMap,
+    authenticated: AuthenticatedUser,
+    body: Bytes,
+) -> Result<Json<CompanionIngestResponse>> {
+    let req: TrainingRunTurnsIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
+    companion::ingestTrainingRunTurns(
         &state.db,
         state.r2.as_deref(),
         authenticated.user_id,

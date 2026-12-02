@@ -25,6 +25,7 @@ pub fn createRouter(state: AppState) -> Router {
         .route("/ingest/achievements", post(companion::achievements))
         .route("/ingest/gacha-pulls", post(companion::gachaPulls))
         .route("/ingest/training-run", post(companion::trainingRun))
+        .route("/ingest/training-run/turn", post(companion::trainingRunTurn))
         .route("/ingest/race-replay", post(companion::raceReplay))
         .route("/ingest/companion/heartbeat", post(companion::heartbeat))
         .route("/ingest/loh-result", post(companion::lohResult))
@@ -94,6 +95,7 @@ mod tests {
             "/ingest/achievements",
             "/ingest/gacha-pulls",
             "/ingest/training-run",
+            "/ingest/training-run/turn",
             "/ingest/race-replay",
             "/ingest/companion/heartbeat",
             "/ingest/loh-result",
