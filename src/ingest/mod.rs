@@ -206,18 +206,21 @@ pub(crate) async fn resolveAccountId(
     .await?;
 
     if verified.is_empty() {
-        return Err(AppError::Forbidden(
-            "No verified linked account. Link and verify your trainer account first.".into(),
-        ));
+        return Err(AppError::AccountNotLinked {
+            message: "No verified linked account. Link and verify your trainer account first."
+                .into(),
+            account_id: requested.map(ToOwned::to_owned),
+        });
     }
 
     if let Some(req) = requested {
         if verified.contains(&req.to_string()) {
             return Ok(req.to_string());
         }
-        return Err(AppError::Forbidden(
-            "Requested account_id is not verified for this user.".into(),
-        ));
+        return Err(AppError::AccountNotLinked {
+            message: "Requested account_id is not verified for this user.".into(),
+            account_id: Some(req.to_string()),
+        });
     }
 
     if verified.len() == 1 {

@@ -1,7 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Read;
 
-use axum::http::HeaderMap;
+use axum::http::{header::CONTENT_ENCODING, HeaderMap};
 use chrono::Utc;
+use flate2::read::GzDecoder;
 use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -9,6 +12,8 @@ use sha2::{Digest, Sha256};
 use crate::ingest::{AppError, Result};
 use crate::types::companion::{DEFAULT_SIGNING_MAX_SKEW_SECS, FORBIDDEN_AUTH_KEYS};
 pub use crate::types::companion::SigningConfig;
+
+pub const MAX_DECOMPRESSED_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -73,6 +78,39 @@ fn parseSigningKeys(raw: &str) -> HashMap<String, Vec<u8>> {
         }
     }
     map
+}
+
+/// Decompresses `Content-Encoding: gzip` / `x-gzip` request bodies with a strict 32 MiB cap
+/// to guard against zip bombs.
+pub fn decodeRequestBody<'a>(headers: &HeaderMap, raw_body: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    let encoding = headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+
+    match encoding.as_deref() {
+        None | Some("") | Some("identity") => Ok(Cow::Borrowed(raw_body)),
+        Some("gzip") | Some("x-gzip") => {
+            let decoder = GzDecoder::new(raw_body);
+            let mut limited = decoder.take((MAX_DECOMPRESSED_BODY_BYTES + 1) as u64);
+            let mut out = Vec::new();
+            limited
+                .read_to_end(&mut out)
+                .map_err(|e| AppError::BadRequest(format!("Invalid gzip request body: {e}")))?;
+
+            if out.len() > MAX_DECOMPRESSED_BODY_BYTES {
+                return Err(AppError::PayloadTooLarge(
+                    "Decompressed request body exceeds 32 MiB limit".into(),
+                ));
+            }
+
+            Ok(Cow::Owned(out))
+        }
+        Some(other) => Err(AppError::UnsupportedMediaType(format!(
+            "Unsupported Content-Encoding: {other}"
+        ))),
+    }
 }
 
 /// Scans parsed JSON recursively for forbidden credential/session fields without
@@ -271,5 +309,46 @@ mod tests {
         };
         assert!(!dev_cfg.isEnforced());
         assert!(integrityGuardAt(&dev_cfg, &HeaderMap::new(), b"{}", 1_000).is_ok());
+    }
+
+    #[test]
+    fn decodeRequestBodyHandlesIdentityGzipInvalidZipBombAndUnsupported() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let plain = br#"{"name":"Gold Ship","speed":1200}"#;
+        let cow_plain = decodeRequestBody(&HeaderMap::new(), plain).unwrap();
+        assert!(matches!(cow_plain, Cow::Borrowed(_)));
+        assert_eq!(cow_plain.as_ref(), plain);
+
+        let mut identity_headers = HeaderMap::new();
+        identity_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        let cow_id = decodeRequestBody(&identity_headers, plain).unwrap();
+        assert!(matches!(cow_id, Cow::Borrowed(_)));
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(plain).unwrap();
+        let gz_plain = enc.finish().unwrap();
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let decoded = decodeRequestBody(&gz_headers, &gz_plain).unwrap();
+        assert_eq!(decoded.as_ref(), plain);
+        assert!(noAuthLeakGuard(&decoded).is_ok());
+
+        let corrupt = decodeRequestBody(&gz_headers, b"not-valid-gzip").unwrap_err();
+        assert!(matches!(corrupt, AppError::BadRequest(_)));
+
+        let mut br_headers = HeaderMap::new();
+        br_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+        let unsupported = decodeRequestBody(&br_headers, plain).unwrap_err();
+        assert!(matches!(unsupported, AppError::UnsupportedMediaType(_)));
+
+        // Zip bomb test: > 32 MiB of zeros compresses into ~33 KiB
+        let bomb_raw = vec![0u8; MAX_DECOMPRESSED_BODY_BYTES + 1024];
+        let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        bomb_enc.write_all(&bomb_raw).unwrap();
+        let bomb_gz = bomb_enc.finish().unwrap();
+        let bomb_err = decodeRequestBody(&gz_headers, &bomb_gz).unwrap_err();
+        assert!(matches!(bomb_err, AppError::PayloadTooLarge(_)));
     }
 }

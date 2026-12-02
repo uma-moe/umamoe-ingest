@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
 pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
 pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
+pub(crate) const MAX_BATCH_ITEMS: usize = 100;
 pub(crate) const DEFAULT_SIGNING_MAX_SKEW_SECS: i64 = 300;
 
 pub(crate) const FORBIDDEN_AUTH_KEYS: &[&str] = &[
@@ -468,4 +469,49 @@ pub struct EventRecordIngestRequest {
     pub details_json: serde_json::Value,
     #[serde(default)]
     pub ranking_snapshots: Vec<EventRankingSnapshotInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchIngestRequest {
+    pub items: Vec<BatchIngestItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchIngestItem {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchIngestItemResult {
+    pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub ok: bool,
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchIngestResponse {
+    pub status: &'static str,
+    pub total: usize,
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub results: Vec<BatchIngestItemResult>,
 }

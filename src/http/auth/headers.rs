@@ -4,7 +4,7 @@
 use super::{
     AuthRequestContext, Credential, API_KEY_HEADER, API_TOKEN_HEADER, BROWSER_PROOF_COOKIE,
     BROWSER_PROOF_HEADER, BROWSER_PROOF_SOURCE_HEADER, BROWSER_PROOF_TTL_HEADER,
-    BROWSER_WARMUP_COOKIE,
+    BROWSER_WARMUP_COOKIE, COMPANION_TOKEN_HEADER,
 };
 use axum::http::{
     header::{self, SET_COOKIE},
@@ -49,6 +49,12 @@ pub fn extractBearerToken(headers: &HeaderMap) -> Option<&str> {
     let value = headerStr(headers, header::AUTHORIZATION.as_str())?.trim();
     let (scheme, token) = value.split_once(' ')?;
     (scheme.eq_ignore_ascii_case("Bearer") && !token.trim().is_empty()).then_some(token.trim())
+}
+
+pub fn extractCompanionToken(headers: &HeaderMap) -> Option<&str> {
+    headerStr(headers, COMPANION_TOKEN_HEADER)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 pub fn extractBrowserProof(headers: &HeaderMap) -> Option<&str> {

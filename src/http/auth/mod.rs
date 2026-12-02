@@ -107,6 +107,57 @@ async fn authorizeRequest(
     let context = buildContext(method, uri, headers);
     logAuthRequest(&context, headers);
 
+    if let Some(companion_token) = headers::extractCompanionToken(headers) {
+        tracing::info!(
+            method = %context.method,
+            path = %context.path,
+            host = context.host.as_deref().unwrap_or("<none>"),
+            token_len = companion_token.len(),
+            "Verifying ingest request with companion session token"
+        );
+        return match backend.verifyCompanionToken(context, companion_token).await {
+            Ok(response)
+                if response.valid && response.credential.as_deref() == Some("companion_session") =>
+            {
+                let user_id = response.userId();
+                if user_id.is_none() {
+                    tracing::warn!(
+                        credential = response.credential.as_deref().unwrap_or("<none>"),
+                        message = response.message.as_deref().unwrap_or("<none>"),
+                        error = response.error.as_deref().unwrap_or("<none>"),
+                        "Backend accepted companion session without user_id"
+                    );
+                }
+                AuthDecision::Allow(AuthContext { user_id })
+            }
+            Ok(response) => {
+                tracing::warn!(
+                    valid = response.valid,
+                    credential = response.credential.as_deref().unwrap_or("<none>"),
+                    message = response.message.as_deref().unwrap_or("<none>"),
+                    error = response.error.as_deref().unwrap_or("<none>"),
+                    has_user_id = response.userId().is_some(),
+                    "Backend rejected companion session token for ingest request"
+                );
+                if response.error.as_deref() == Some("companion_session_scope_denied") {
+                    AuthDecision::Reject(AuthRejection::forbidden(
+                        "Companion session scope denied",
+                    ))
+                } else {
+                    AuthDecision::Reject(AuthRejection::unauthorized(
+                        "Invalid companion session token",
+                    ))
+                }
+            }
+            Err(err) => {
+                tracing::error!("Backend companion session verification failed: {err:?}");
+                AuthDecision::Reject(AuthRejection::badGateway(
+                    "Authentication backend unavailable",
+                ))
+            }
+        };
+    }
+
     if let Some(bearer_token) = headers::extractBearerToken(headers) {
         tracing::info!(
             method = %context.method,
@@ -116,7 +167,13 @@ async fn authorizeRequest(
             "Verifying ingest request with bearer token"
         );
         return match backend.verifyBearerToken(context, bearer_token).await {
-            Ok(response) if response.valid && response.credential.as_deref() == Some("bearer") => {
+            Ok(response)
+                if response.valid
+                    && matches!(
+                        response.credential.as_deref(),
+                        Some("bearer" | "companion_session")
+                    ) =>
+            {
                 let user_id = response.userId();
                 if user_id.is_none() {
                     tracing::warn!(
@@ -137,7 +194,13 @@ async fn authorizeRequest(
                     has_user_id = response.userId().is_some(),
                     "Backend rejected bearer token for ingest request"
                 );
-                AuthDecision::Reject(AuthRejection::unauthorized("Invalid bearer token"))
+                if response.error.as_deref() == Some("companion_session_scope_denied") {
+                    AuthDecision::Reject(AuthRejection::forbidden(
+                        "Companion session scope denied",
+                    ))
+                } else {
+                    AuthDecision::Reject(AuthRejection::unauthorized("Invalid bearer token"))
+                }
             }
             Err(err) => {
                 tracing::error!("Backend bearer token verification failed: {err:?}");
@@ -262,6 +325,7 @@ fn logAuthRequest(context: &RequestContext, headers: &HeaderMap) {
         referer = context.referer.as_deref().unwrap_or("<none>"),
         host = context.host.as_deref().unwrap_or("<none>"),
         has_authorization = headers.contains_key(AUTHORIZATION_HEADER),
+        has_companion_token = headers::extractCompanionToken(headers).is_some(),
         has_bearer = headers::extractBearerToken(headers).is_some(),
         has_api_credential = headers::extractApiCredential(headers).is_some(),
         has_browser_proof = headers::extractBrowserProof(headers).is_some(),
@@ -271,8 +335,9 @@ fn logAuthRequest(context: &RequestContext, headers: &HeaderMap) {
 
 #[cfg(test)]
 mod tests {
-    use super::{buildContext, headers};
+    use super::{buildContext, headers, CompanionSessionVerify, VerifyInternalResponse};
     use axum::http::{HeaderMap, HeaderValue, Method, Uri};
+    use uuid::Uuid;
 
     #[test]
     fn extractsBearerToken() {
@@ -322,5 +387,35 @@ mod tests {
         assert_eq!(context.referer, None);
         assert_eq!(context.host, None);
         assert_eq!(context.record_usage, None);
+    }
+
+    #[test]
+    fn extractsCompanionTokenAndResolvesUserId() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-Companion-Token",
+            HeaderValue::from_static("  uma_cmp_testtoken1234567890  "),
+        );
+        assert_eq!(
+            headers::extractCompanionToken(&headers),
+            Some("uma_cmp_testtoken1234567890")
+        );
+
+        let uid = Uuid::new_v4();
+        let resp = VerifyInternalResponse {
+            valid: true,
+            credential: Some("companion_session".to_string()),
+            message: None,
+            error: None,
+            user_id: None,
+            sub: None,
+            api_key: None,
+            browser_proof: None,
+            companion_session: Some(CompanionSessionVerify {
+                session_id: Uuid::new_v4(),
+                user_id: uid,
+            }),
+        };
+        assert_eq!(resp.userId(), Some(uid));
     }
 }

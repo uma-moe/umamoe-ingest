@@ -37,6 +37,7 @@ struct VerifyInternalResponse {
     sub: Option<Uuid>,
     api_key: Option<ApiKeyVerify>,
     browser_proof: Option<BrowserProofVerify>,
+    companion_session: Option<CompanionSessionVerify>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +48,13 @@ struct ApiKeyVerify {
 #[derive(Debug, Deserialize)]
 struct BrowserProofVerify {
     user_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompanionSessionVerify {
+    #[allow(dead_code)]
+    session_id: Uuid,
+    user_id: Uuid,
 }
 
 #[derive(Debug)]
@@ -63,6 +71,7 @@ pub const BROWSER_WARMUP_COOKIE: &str = "uma_browser_warmup";
 pub const BROWSER_PROOF_HEADER: &str = "X-Browser-Proof";
 pub const BROWSER_PROOF_TTL_HEADER: &str = "X-Browser-Proof-TTL";
 pub const BROWSER_PROOF_SOURCE_HEADER: &str = "X-Browser-Proof-Source";
+pub const COMPANION_TOKEN_HEADER: &str = "X-Companion-Token";
 pub const API_KEY_HEADER: &str = "X-API-Key";
 pub const API_TOKEN_HEADER: &str = "X-API-Token";
 pub const AUTHORIZATION_HEADER: &str = "Authorization";

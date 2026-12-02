@@ -33,6 +33,7 @@ pub fn createRouter(state: AppState) -> Router {
         .route("/ingest/tt-cutoff", post(companion::ttCutoff))
         .route("/ingest/cm-chara-stats", post(companion::cmCharaStats))
         .route("/ingest/event-record", post(companion::eventRecord))
+        .route("/ingest/batch", post(companion::batch))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::requireAuth,
@@ -56,7 +57,7 @@ mod tests {
     use axum::{
         body::{to_bytes, Body, Bytes},
         extract::{Query, State},
-        http::{Request, StatusCode},
+        http::{HeaderMap, Request, StatusCode},
         response::IntoResponse,
     };
     use tower::ServiceExt;
@@ -103,6 +104,7 @@ mod tests {
             "/ingest/tt-cutoff",
             "/ingest/cm-chara-stats",
             "/ingest/event-record",
+            "/ingest/batch",
         ] {
             let response = app
                 .clone()
@@ -128,10 +130,23 @@ mod tests {
                     user_id: Uuid::nil(),
                 };
                 let result = if append {
-                    ingest::veteranAppend(State(state.clone()), params, user, Bytes::from(body))
-                        .await
+                    ingest::veteranAppend(
+                        State(state.clone()),
+                        params,
+                        HeaderMap::new(),
+                        user,
+                        Bytes::from(body),
+                    )
+                    .await
                 } else {
-                    ingest::veteranList(State(state.clone()), params, user, Bytes::from(body)).await
+                    ingest::veteranList(
+                        State(state.clone()),
+                        params,
+                        HeaderMap::new(),
+                        user,
+                        Bytes::from(body),
+                    )
+                    .await
                 };
                 let response = result.unwrap_err().into_response();
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -141,5 +156,32 @@ mod tests {
                 assert!(body["error"].as_str().unwrap().starts_with(message));
             }
         }
+
+        // Structured AppError serialization for account_not_linked, payload_too_large, and unsupported encoding.
+        let unlinked = crate::ingest::AppError::AccountNotLinked {
+            message: "No verified linked account.".into(),
+            account_id: Some("280420104509".into()),
+        }
+        .into_response();
+        assert_eq!(unlinked.status(), StatusCode::FORBIDDEN);
+        let unlinked_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(unlinked.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(unlinked_body["code"], "account_not_linked");
+        assert_eq!(unlinked_body["account_id"], "280420104509");
+        assert_eq!(unlinked_body["status"], 403);
+
+        let too_large = crate::ingest::AppError::PayloadTooLarge("too big".into()).into_response();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let too_large_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(too_large.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(too_large_body["code"], "payload_too_large");
+
+        let unsupported =
+            crate::ingest::AppError::UnsupportedMediaType("bad encoding".into()).into_response();
+        assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let unsupported_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(unsupported.into_body(), 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(unsupported_body["code"], "unsupported_content_encoding");
     }
 }

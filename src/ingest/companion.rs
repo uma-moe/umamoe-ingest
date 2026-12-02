@@ -588,7 +588,6 @@ async fn uploadGzipJson(
 #[derive(sqlx::FromRow)]
 struct ExistingTrainingRunState {
     run_mode: String,
-    status: String,
     has_turn_log: bool,
     turn_count: i32,
     last_turn: Option<i32>,
@@ -606,7 +605,7 @@ async fn fetchExistingRunState(
 ) -> Result<Option<ExistingTrainingRunState>> {
     let row = sqlx::query_as::<_, ExistingTrainingRunState>(
         r#"
-        SELECT run_mode, status, has_turn_log, turn_count, last_turn,
+        SELECT run_mode, has_turn_log, turn_count, last_turn,
                r2_key, r2_prefix, r2_turns_prefix, r2_size_bytes, rollup_counted
         FROM training_runs
         WHERE account_id = $1 AND run_id = $2
@@ -750,9 +749,9 @@ pub async fn ingestTrainingRunTurns(
         .as_ref()
         .and_then(|e| e.r2_turns_prefix.clone())
         .unwrap_or_else(|| runTurnsPrefix(&prefix));
-    let meta_key = runMetaKey(&prefix);
+    let existing_meta_key = existing.as_ref().and_then(|e| e.r2_key.clone());
 
-    let mut uploaded_keys = Vec::with_capacity(turns.len() + 1);
+    let mut uploaded_keys = Vec::with_capacity(turns.len());
     let mut batch_bytes = 0i64;
     let mut max_turn = 0i32;
 
@@ -800,30 +799,6 @@ pub async fn ingestTrainingRunTurns(
         .summary_metrics
         .unwrap_or_else(|| serde_json::json!({}));
 
-    let meta_doc = serde_json::json!({
-        "v": 2,
-        "run_id": req.run_id,
-        "account_id": account_id,
-        "region": region,
-        "scenario_id": req.scenario_id,
-        "card_id": req.card_id,
-        "run_mode": "manual",
-        "status": existing.as_ref().map(|e| e.status.as_str()).unwrap_or("in_progress"),
-        "turn_count": new_turn_count,
-        "last_turn": new_last_turn,
-        "final_stats": final_stats,
-        "deck": deck,
-        "summary_metrics": summary_metrics,
-        "started_at": started_at,
-        "updated_at": now,
-    });
-    if let Err(err) = uploadGzipJson(client, &meta_key, &meta_doc).await {
-        for k in uploaded_keys {
-            let _ = client.deleteObject(client.runsBucket(), &k).await;
-        }
-        return Err(err);
-    }
-
     let db_result: Result<()> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
@@ -853,7 +828,7 @@ pub async fn ingestTrainingRunTurns(
                 has_turn_log = TRUE,
                 turn_count = GREATEST(training_runs.turn_count, EXCLUDED.turn_count),
                 last_turn = GREATEST(COALESCE(training_runs.last_turn, 0), EXCLUDED.last_turn),
-                r2_key = COALESCE(training_runs.r2_key, EXCLUDED.r2_key),
+                r2_key = training_runs.r2_key,
                 r2_prefix = COALESCE(training_runs.r2_prefix, EXCLUDED.r2_prefix),
                 r2_turns_prefix = COALESCE(training_runs.r2_turns_prefix, EXCLUDED.r2_turns_prefix),
                 r2_size_bytes = COALESCE(training_runs.r2_size_bytes, 0) + COALESCE(EXCLUDED.r2_size_bytes, 0),
@@ -879,7 +854,7 @@ pub async fn ingestTrainingRunTurns(
         .bind(&region)
         .bind(new_turn_count)
         .bind(new_last_turn)
-        .bind(&meta_key)
+        .bind(Option::<String>::None)
         .bind(&prefix)
         .bind(&turns_prefix)
         .bind(batch_bytes)
@@ -897,7 +872,6 @@ pub async fn ingestTrainingRunTurns(
 
     if let Err(err) = db_result {
         if is_new_row {
-            let _ = client.deleteObject(client.runsBucket(), &meta_key).await;
             for k in uploaded_keys {
                 let _ = client.deleteObject(client.runsBucket(), &k).await;
             }
@@ -914,7 +888,7 @@ pub async fn ingestTrainingRunTurns(
         deleted: 0,
         total: i64::from(new_turn_count),
         id: Some(req.run_id),
-        r2_key: Some(meta_key),
+        r2_key: existing_meta_key,
         r2_prefix: Some(prefix),
         r2_turns_prefix: Some(turns_prefix),
     })

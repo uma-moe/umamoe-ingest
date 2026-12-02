@@ -133,6 +133,18 @@ pub enum AppError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    #[error("Account not linked: {message}")]
+    AccountNotLinked {
+        message: String,
+        account_id: Option<String>,
+    },
+
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
+    #[error("Unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+
     #[error("Service unavailable: {0}")]
     ServiceUnavailable(String),
 
