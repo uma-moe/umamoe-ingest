@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::ingest::{self, companion, AppError, Result, VeteranCharacter};
 use crate::types::companion::{
     AchievementsIngestRequest, BatchIngestItem, BatchIngestItemResult, BatchIngestRequest,
-    BatchIngestResponse, CmCharaStatsIngestRequest, CmResultIngestRequest,
+    BatchIngestResponse, CharactersIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
     CompanionIngestResponse, EventRecordIngestRequest, GachaPullsIngestRequest, HeartbeatResponse,
     LohRankingsIngestRequest, LohResultIngestRequest, ProfileIngestRequest,
     RaceReplayIngestRequest, SupportRosterIngestRequest, TrainingRunIngestRequest,
@@ -313,9 +313,7 @@ pub async fn batch(
         let item_id = item.id.clone();
         let kind = item.kind.clone();
         let item_account_id = item.account_id.clone();
-        let account_override = item_account_id
-            .as_deref()
-            .or(params.account_id.as_deref());
+        let account_override = item_account_id.as_deref().or(params.account_id.as_deref());
 
         match executeBatchItem(&state, authenticated.user_id, account_override, item).await {
             Ok((is_skipped, response)) => {
@@ -398,6 +396,11 @@ async fn executeBatchItem(
             let resp = companion::ingestSupportRoster(&state.db, user_id, account_id, req).await?;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
+        "characters" => {
+            let req: CharactersIngestRequest = parseBatchPayload(item.payload)?;
+            let resp = companion::ingestCharacters(&state.db, user_id, account_id, req).await?;
+            Ok((resp.skipped, serializeBatchOk(&resp)?))
+        }
         "cm_result" => {
             let req: CmResultIngestRequest = parseBatchPayload(item.payload)?;
             let resp = companion::ingestCmResult(&state.db, user_id, account_id, req).await?;
@@ -476,7 +479,8 @@ async fn executeBatchItem(
         }
         "veterans" => {
             let chars: Vec<VeteranCharacter> = parseBatchPayload(item.payload)?;
-            let resp = ingest::ingestVeterans(&state.db, user_id, account_id, &chars, false).await?;
+            let resp =
+                ingest::ingestVeterans(&state.db, user_id, account_id, &chars, false).await?;
             Ok((false, serializeBatchOk(&resp)?))
         }
         "veterans_append" => {
@@ -538,7 +542,8 @@ mod tests {
         let mut leak_enc = GzEncoder::new(Vec::new(), Compression::default());
         leak_enc.write_all(leak).unwrap();
         let leak_gz = leak_enc.finish().unwrap();
-        let err = guardAndDeserialize::<BatchIngestRequest>(&state, &headers, &leak_gz).unwrap_err();
+        let err =
+            guardAndDeserialize::<BatchIngestRequest>(&state, &headers, &leak_gz).unwrap_err();
         assert!(matches!(err, AppError::BadRequest(_)));
     }
 

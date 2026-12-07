@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
+pub(crate) const MAX_CHARACTERS: usize = 2000;
 pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
 pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
 pub(crate) const MAX_BATCH_ITEMS: usize = 100;
@@ -47,6 +48,7 @@ pub enum SyncCategory {
     LohResults,
     Events,
     AnonAggregates,
+    Characters,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +63,8 @@ pub struct CompanionSyncPrefs {
     pub sync_profile_live: bool,
     pub sync_loh_results: bool,
     pub sync_events: bool,
+    #[serde(default = "defaultTrue")]
+    pub sync_characters: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -126,6 +130,10 @@ pub struct SupportRosterItemInput {
     pub experience: i32,
 }
 
+fn defaultTrue() -> bool {
+    true
+}
+
 fn defaultLevel() -> i16 {
     1
 }
@@ -135,6 +143,20 @@ pub struct SupportRosterIngestRequest {
     #[serde(default)]
     pub replace_all: bool,
     pub cards: Vec<SupportRosterItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CharactersIngestRequest {
+    #[serde(default)]
+    pub replace_all: bool,
+    pub characters: Vec<CharacterItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CharacterItemInput {
+    pub card_id: i32,
+    #[serde(default)]
+    pub talent_level: i16,
 }
 
 #[derive(Debug, Deserialize)]

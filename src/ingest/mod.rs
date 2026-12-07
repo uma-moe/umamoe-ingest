@@ -181,6 +181,7 @@ pub(crate) async fn isSyncEnabled(
         SyncCategory::LohResults => "sync_loh_results",
         SyncCategory::Events => "sync_events",
         SyncCategory::AnonAggregates => "allow_anon_aggregates",
+        SyncCategory::Characters => "sync_characters",
     };
 
     let sql = format!("SELECT {column} FROM companion_sync_prefs WHERE account_id = $1");

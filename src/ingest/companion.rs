@@ -7,12 +7,13 @@ use uuid::Uuid;
 use crate::ingest::{isSyncEnabled, lockAccountIngest, resolveAccountId, AppError, Result};
 use crate::r2::{gzipBytes, R2Client};
 use crate::types::companion::{
-    AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
-    CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest,
+    AchievementsIngestRequest, CharactersIngestRequest, CmCharaStatsIngestRequest,
+    CmResultIngestRequest, CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest,
     GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest, LohResultIngestRequest,
     ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
     SyncCategory, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
-    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_GACHA_PULLS_BATCH, MAX_ROSTER_CARDS,
+    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_CHARACTERS, MAX_GACHA_PULLS_BATCH,
+    MAX_ROSTER_CARDS,
 };
 
 const MAX_TURNS_BATCH: usize = 200;
@@ -214,6 +215,100 @@ pub async fn ingestSupportRoster(
         skipped: false,
         reason: None,
         inserted: req.cards.len() as i64,
+        updated: 0,
+        deleted,
+        total,
+        id: None,
+        r2_key: None,
+        r2_prefix: None,
+        r2_turns_prefix: None,
+    })
+}
+
+pub async fn ingestCharacters(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: CharactersIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    if req.characters.is_empty() && !req.replace_all {
+        return Err(AppError::BadRequest(
+            "Character list must not be empty".into(),
+        ));
+    }
+    if req.characters.len() > MAX_CHARACTERS {
+        return Err(AppError::BadRequest(format!(
+            "Character list exceeds maximum of {MAX_CHARACTERS}"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(req.characters.len());
+    for character in &req.characters {
+        if character.card_id <= 0 {
+            return Err(AppError::BadRequest(format!(
+                "Invalid card_id {}",
+                character.card_id
+            )));
+        }
+        if !seen.insert(character.card_id) {
+            return Err(AppError::BadRequest(format!(
+                "Duplicate card_id {} in upload",
+                character.card_id
+            )));
+        }
+    }
+
+    let account_id = resolveAccountId(db, user_id, requested_account).await?;
+    if !isSyncEnabled(db, &account_id, SyncCategory::Characters).await? {
+        return Ok(skippedResponse("characters"));
+    }
+
+    let mut tx = db.begin().await?;
+    lockAccountIngest(&mut tx, &account_id).await?;
+
+    let mut deleted = 0i64;
+    if req.replace_all {
+        let keep_ids: Vec<i32> = req.characters.iter().map(|c| c.card_id).collect();
+        let res = sqlx::query(
+            "DELETE FROM trainer_characters WHERE account_id = $1 AND NOT (card_id = ANY($2))",
+        )
+        .bind(&account_id)
+        .bind(&keep_ids)
+        .execute(&mut *tx)
+        .await?;
+        deleted = res.rows_affected() as i64;
+    }
+
+    for character in &req.characters {
+        sqlx::query(
+            r#"
+            INSERT INTO trainer_characters (
+                account_id, card_id, talent_level, updated_at
+            ) VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (account_id, card_id) DO UPDATE SET
+            talent_level = EXCLUDED.talent_level,
+            updated_at = NOW()
+            "#,
+        )
+        .bind(&account_id)
+        .bind(character.card_id)
+        .bind(character.talent_level)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM trainer_characters WHERE account_id = $1")
+            .bind(&account_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    tx.commit().await?;
+
+    Ok(CompanionIngestResponse {
+        status: "ok",
+        skipped: false,
+        reason: None,
+        inserted: req.characters.len() as i64,
         updated: 0,
         deleted,
         total,
@@ -559,11 +654,7 @@ pub fn extractTurnItemsFromTurnLog(turn_log: &serde_json::Value) -> Vec<Training
     }]
 }
 
-async fn uploadGzipJson(
-    client: &R2Client,
-    key: &str,
-    value: &serde_json::Value,
-) -> Result<i64> {
+async fn uploadGzipJson(client: &R2Client, key: &str, value: &serde_json::Value) -> Result<i64> {
     let json_bytes = serde_json::to_vec(value)
         .map_err(|e| AppError::Internal(format!("Failed to serialize R2 JSON: {e}")))?;
     let gz_bytes = gzipBytes(&json_bytes)
@@ -744,7 +835,9 @@ pub async fn ingestTrainingRunTurns(
     let prefix = existing
         .as_ref()
         .and_then(|e| e.r2_prefix.clone())
-        .unwrap_or_else(|| runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, req.run_id));
+        .unwrap_or_else(|| {
+            runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, req.run_id)
+        });
     let turns_prefix = existing
         .as_ref()
         .and_then(|e| e.r2_turns_prefix.clone())
@@ -787,17 +880,11 @@ pub async fn ingestTrainingRunTurns(
     let prev_turn_count = existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
     let prev_last_turn = existing.as_ref().and_then(|e| e.last_turn).unwrap_or(0);
     let new_last_turn = prev_last_turn.max(max_turn);
-    let new_turn_count = prev_turn_count
-        .max(turns.len() as i32)
-        .max(new_last_turn);
+    let new_turn_count = prev_turn_count.max(turns.len() as i32).max(new_last_turn);
 
-    let final_stats = req
-        .final_stats
-        .unwrap_or_else(|| serde_json::json!({}));
+    let final_stats = req.final_stats.unwrap_or_else(|| serde_json::json!({}));
     let deck = req.deck.unwrap_or_else(|| serde_json::json!([]));
-    let summary_metrics = req
-        .summary_metrics
-        .unwrap_or_else(|| serde_json::json!({}));
+    let summary_metrics = req.summary_metrics.unwrap_or_else(|| serde_json::json!({}));
 
     let db_result: Result<()> = async {
         let mut tx = db.begin().await?;
@@ -953,10 +1040,7 @@ pub async fn ingestTrainingRun(
                     .unwrap_or_else(|| runTurnsPrefix(&prefix));
                 let meta_key = runMetaKey(&prefix);
 
-                let mut total_size = existing
-                    .as_ref()
-                    .and_then(|e| e.r2_size_bytes)
-                    .unwrap_or(0);
+                let mut total_size = existing.as_ref().and_then(|e| e.r2_size_bytes).unwrap_or(0);
                 let mut uploaded_turn_keys = Vec::new();
                 let mut extracted_count = 0i32;
                 let mut max_extracted_turn = 0i32;
@@ -1356,6 +1440,7 @@ pub async fn getHeartbeat(
         sync_profile_live: bool,
         sync_loh_results: bool,
         sync_events: bool,
+        sync_characters: bool,
         allow_anon_aggregates: bool,
         updated_at: chrono::DateTime<Utc>,
     }
@@ -1364,7 +1449,7 @@ pub async fn getHeartbeat(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               sync_loh_results, sync_events, allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, sync_characters, allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,
@@ -1385,6 +1470,7 @@ pub async fn getHeartbeat(
             sync_profile_live: r.sync_profile_live,
             sync_loh_results: r.sync_loh_results,
             sync_events: r.sync_events,
+            sync_characters: r.sync_characters,
             allow_anon_aggregates: r.allow_anon_aggregates,
             updated_at: r.updated_at,
         },
@@ -1399,6 +1485,7 @@ pub async fn getHeartbeat(
             sync_profile_live: true,
             sync_loh_results: true,
             sync_events: true,
+            sync_characters: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         },
@@ -1416,7 +1503,9 @@ fn normalizeRegion(raw: &str) -> Result<String> {
     match val.as_str() {
         "" => Ok("global".to_string()),
         "global" | "jp" => Ok(val),
-        _ => Err(AppError::BadRequest("region must be 'global' or 'jp'".into())),
+        _ => Err(AppError::BadRequest(
+            "region must be 'global' or 'jp'".into(),
+        )),
     }
 }
 
@@ -2037,14 +2126,16 @@ mod tests {
     fn manualVsIndependentRunValidationIsStrict() {
         assert!(validateTrainingRunPayload(&baseRun(RunMode::Manual, None), false).is_err());
         assert!(validateTrainingRunPayload(&baseRun(RunMode::Manual, None), true).is_ok());
-        assert!(
-            validateTrainingRunPayload(&baseRun(RunMode::Manual, Some(serde_json::Value::Null)), false)
-                .is_err()
-        );
-        assert!(
-            validateTrainingRunPayload(&baseRun(RunMode::Manual, Some(serde_json::json!([1]))), false)
-                .is_ok()
-        );
+        assert!(validateTrainingRunPayload(
+            &baseRun(RunMode::Manual, Some(serde_json::Value::Null)),
+            false
+        )
+        .is_err());
+        assert!(validateTrainingRunPayload(
+            &baseRun(RunMode::Manual, Some(serde_json::json!([1]))),
+            false
+        )
+        .is_ok());
 
         assert!(validateTrainingRunPayload(&baseRun(RunMode::Independent, None), false).is_ok());
         assert!(validateTrainingRunPayload(
@@ -2070,8 +2161,14 @@ mod tests {
         assert_eq!(runMetaKey(&manual), format!("{manual}/run.json.gz"));
         let turns_dir = runTurnsPrefix(&manual);
         assert_eq!(turns_dir, format!("{manual}/turns/"));
-        assert_eq!(runTurnKey(&turns_dir, 1), format!("{manual}/turns/001.json.gz"));
-        assert_eq!(runTurnKey(&turns_dir, 78), format!("{manual}/turns/078.json.gz"));
+        assert_eq!(
+            runTurnKey(&turns_dir, 1),
+            format!("{manual}/turns/001.json.gz")
+        );
+        assert_eq!(
+            runTurnKey(&turns_dir, 78),
+            format!("{manual}/turns/078.json.gz")
+        );
     }
 
     #[test]
@@ -2107,6 +2204,9 @@ mod tests {
             estimateTtClassPlayers("global", 5, 3000, 7000, 7001, None),
             Some(10_000)
         );
-        assert_eq!(estimateTtClassPlayers("global", 7, 100, 100, 100, None), None);
+        assert_eq!(
+            estimateTtClassPlayers("global", 7, 100, 100, 100, None),
+            None
+        );
     }
 }
