@@ -132,7 +132,17 @@ pub async fn ingestProfile(
     })
 }
 
+pub(crate) fn validate_source(source: &str) -> Result<()> {
+    match source {
+        "memory" | "login" => Ok(()),
+        other => Err(AppError::BadRequest(format!(
+            "Unknown inventory source {other}"
+        ))),
+    }
+}
+
 pub(crate) fn validate_roster_request(req: &SupportRosterIngestRequest) -> Result<()> {
+    validate_source(&req.source)?;
     if req.cards.is_empty() {
         return Err(AppError::BadRequest(
             "Support roster card list must not be empty".into(),
@@ -188,12 +198,13 @@ pub async fn ingestSupportRoster(
         sqlx::query(
             r#"
             INSERT INTO trainer_support_roster (
-                account_id, support_card_id, limit_break, level, experience, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, NOW())
+                account_id, support_card_id, limit_break, level, experience, source, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, NOW())
             ON CONFLICT (account_id, support_card_id) DO UPDATE SET
                 limit_break = EXCLUDED.limit_break,
                 level = EXCLUDED.level,
                 experience = EXCLUDED.experience,
+                source = EXCLUDED.source,
                 updated_at = NOW()
             "#,
         )
@@ -202,6 +213,7 @@ pub async fn ingestSupportRoster(
         .bind(card.limit_break)
         .bind(card.level)
         .bind(card.experience)
+        .bind(&req.source)
         .execute(&mut *tx)
         .await?;
     }
@@ -231,6 +243,7 @@ pub async fn ingestSupportRoster(
 }
 
 pub(crate) fn validate_characters_request(req: &CharactersIngestRequest) -> Result<()> {
+    validate_source(&req.source)?;
     if req.characters.is_empty() {
         return Err(AppError::BadRequest(
             "Character list must not be empty".into(),
@@ -292,16 +305,18 @@ pub async fn ingestCharacters(
         sqlx::query(
             r#"
             INSERT INTO trainer_characters (
-                account_id, card_id, talent_level, updated_at
-            ) VALUES ($1, $2, $3, NOW())
+                account_id, card_id, talent_level, source, updated_at
+            ) VALUES ($1, $2, $3, $4, NOW())
             ON CONFLICT (account_id, card_id) DO UPDATE SET
             talent_level = EXCLUDED.talent_level,
+            source = EXCLUDED.source,
             updated_at = NOW()
             "#,
         )
         .bind(&account_id)
         .bind(character.card_id)
         .bind(character.talent_level)
+        .bind(&req.source)
         .execute(&mut *tx)
         .await?;
     }
@@ -2224,6 +2239,7 @@ mod tests {
     fn roster_request(replace_all: bool, ids: &[i32]) -> SupportRosterIngestRequest {
         SupportRosterIngestRequest {
             replace_all,
+            source: "memory".to_string(),
             cards: ids
                 .iter()
                 .map(|id| SupportRosterItemInput {
@@ -2239,6 +2255,7 @@ mod tests {
     fn characters_request(replace_all: bool, ids: &[i32]) -> CharactersIngestRequest {
         CharactersIngestRequest {
             replace_all,
+            source: "memory".to_string(),
             characters: ids
                 .iter()
                 .map(|id| CharacterItemInput {
@@ -2261,6 +2278,21 @@ mod tests {
         assert!(validate_characters_request(&characters_request(true, &[])).is_err());
         assert!(validate_characters_request(&characters_request(false, &[])).is_err());
         assert!(validate_characters_request(&characters_request(true, &[100101])).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_inventory_source_is_refused() {
+        let mut roster = roster_request(true, &[30061]);
+        roster.source = "guessed".to_string();
+        assert!(validate_roster_request(&roster).is_err());
+
+        let mut characters = characters_request(true, &[100101]);
+        characters.source = "".to_string();
+        assert!(validate_characters_request(&characters).is_err());
+
+        let mut login = roster_request(true, &[30061]);
+        login.source = "login".to_string();
+        assert!(validate_roster_request(&login).is_ok());
     }
 
     #[test]

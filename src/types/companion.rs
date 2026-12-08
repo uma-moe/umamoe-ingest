@@ -134,6 +134,10 @@ fn defaultTrue() -> bool {
     true
 }
 
+fn defaultSource() -> String {
+    "login".to_string()
+}
+
 fn defaultLevel() -> i16 {
     1
 }
@@ -142,6 +146,8 @@ fn defaultLevel() -> i16 {
 pub struct SupportRosterIngestRequest {
     #[serde(default)]
     pub replace_all: bool,
+    #[serde(default = "defaultSource")]
+    pub source: String,
     pub cards: Vec<SupportRosterItemInput>,
 }
 
@@ -149,6 +155,8 @@ pub struct SupportRosterIngestRequest {
 pub struct CharactersIngestRequest {
     #[serde(default)]
     pub replace_all: bool,
+    #[serde(default = "defaultSource")]
+    pub source: String,
     pub characters: Vec<CharacterItemInput>,
 }
 
