@@ -281,7 +281,7 @@ pub async fn ingestCharacters(
     validate_characters_request(&req)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
-    if !isSyncEnabled(db, &account_id, SyncCategory::Characters).await? {
+    if !isSyncEnabled(db, &account_id, SyncCategory::Trainees).await? {
         return Ok(skippedResponse("characters"));
     }
 
@@ -1465,7 +1465,7 @@ pub async fn getHeartbeat(
         sync_profile_live: bool,
         sync_loh_results: bool,
         sync_events: bool,
-        sync_characters: bool,
+        sync_trainees: bool,
         allow_anon_aggregates: bool,
         updated_at: chrono::DateTime<Utc>,
     }
@@ -1474,7 +1474,7 @@ pub async fn getHeartbeat(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               sync_loh_results, sync_events, sync_characters, allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,
@@ -1495,7 +1495,7 @@ pub async fn getHeartbeat(
             sync_profile_live: r.sync_profile_live,
             sync_loh_results: r.sync_loh_results,
             sync_events: r.sync_events,
-            sync_characters: r.sync_characters,
+            sync_trainees: r.sync_trainees,
             allow_anon_aggregates: r.allow_anon_aggregates,
             updated_at: r.updated_at,
         },
@@ -1510,7 +1510,7 @@ pub async fn getHeartbeat(
             sync_profile_live: true,
             sync_loh_results: true,
             sync_events: true,
-            sync_characters: true,
+            sync_trainees: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         },

@@ -48,7 +48,7 @@ pub enum SyncCategory {
     LohResults,
     Events,
     AnonAggregates,
-    Characters,
+    Trainees,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,7 +64,7 @@ pub struct CompanionSyncPrefs {
     pub sync_loh_results: bool,
     pub sync_events: bool,
     #[serde(default = "defaultTrue")]
-    pub sync_characters: bool,
+    pub sync_trainees: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
