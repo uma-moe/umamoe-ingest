@@ -132,13 +132,8 @@ pub async fn ingestProfile(
     })
 }
 
-pub async fn ingestSupportRoster(
-    db: &PgPool,
-    user_id: Uuid,
-    requested_account: Option<&str>,
-    req: SupportRosterIngestRequest,
-) -> Result<CompanionIngestResponse> {
-    if req.cards.is_empty() && !req.replace_all {
+pub(crate) fn validate_roster_request(req: &SupportRosterIngestRequest) -> Result<()> {
+    if req.cards.is_empty() {
         return Err(AppError::BadRequest(
             "Support roster card list must not be empty".into(),
         ));
@@ -157,6 +152,16 @@ pub async fn ingestSupportRoster(
             )));
         }
     }
+    Ok(())
+}
+
+pub async fn ingestSupportRoster(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: SupportRosterIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    validate_roster_request(&req)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::SupportRoster).await? {
@@ -225,13 +230,8 @@ pub async fn ingestSupportRoster(
     })
 }
 
-pub async fn ingestCharacters(
-    db: &PgPool,
-    user_id: Uuid,
-    requested_account: Option<&str>,
-    req: CharactersIngestRequest,
-) -> Result<CompanionIngestResponse> {
-    if req.characters.is_empty() && !req.replace_all {
+pub(crate) fn validate_characters_request(req: &CharactersIngestRequest) -> Result<()> {
+    if req.characters.is_empty() {
         return Err(AppError::BadRequest(
             "Character list must not be empty".into(),
         ));
@@ -256,6 +256,16 @@ pub async fn ingestCharacters(
             )));
         }
     }
+    Ok(())
+}
+
+pub async fn ingestCharacters(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: CharactersIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    validate_characters_request(&req)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::Characters).await? {
@@ -2096,6 +2106,7 @@ pub async fn ingestEventRecord(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::companion::{CharacterItemInput, SupportRosterItemInput};
 
     fn baseRun(run_mode: RunMode, turn_log: Option<serde_json::Value>) -> TrainingRunIngestRequest {
         TrainingRunIngestRequest {
@@ -2208,5 +2219,59 @@ mod tests {
             estimateTtClassPlayers("global", 7, 100, 100, 100, None),
             None
         );
+    }
+
+    fn roster_request(replace_all: bool, ids: &[i32]) -> SupportRosterIngestRequest {
+        SupportRosterIngestRequest {
+            replace_all,
+            cards: ids
+                .iter()
+                .map(|id| SupportRosterItemInput {
+                    support_card_id: *id,
+                    limit_break: 0,
+                    level: 1,
+                    experience: 0,
+                })
+                .collect(),
+        }
+    }
+
+    fn characters_request(replace_all: bool, ids: &[i32]) -> CharactersIngestRequest {
+        CharactersIngestRequest {
+            replace_all,
+            characters: ids
+                .iter()
+                .map(|id| CharacterItemInput {
+                    card_id: *id,
+                    talent_level: 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_empty_roster_is_refused_even_when_it_asks_to_replace() {
+        assert!(validate_roster_request(&roster_request(true, &[])).is_err());
+        assert!(validate_roster_request(&roster_request(false, &[])).is_err());
+        assert!(validate_roster_request(&roster_request(true, &[30061])).is_ok());
+    }
+
+    #[test]
+    fn an_empty_character_list_is_refused_even_when_it_asks_to_replace() {
+        assert!(validate_characters_request(&characters_request(true, &[])).is_err());
+        assert!(validate_characters_request(&characters_request(false, &[])).is_err());
+        assert!(validate_characters_request(&characters_request(true, &[100101])).is_ok());
+    }
+
+    #[test]
+    fn duplicate_and_oversized_uploads_are_refused() {
+        assert!(validate_roster_request(&roster_request(true, &[30061, 30061])).is_err());
+        assert!(validate_characters_request(&characters_request(true, &[100101, 100101])).is_err());
+        assert!(validate_characters_request(&characters_request(true, &[0])).is_err());
+
+        let oversized: Vec<i32> = (0..=MAX_ROSTER_CARDS as i32).map(|index| 10_000 + index).collect();
+        assert!(validate_roster_request(&roster_request(true, &oversized)).is_err());
+        let oversized: Vec<i32> = (0..=MAX_CHARACTERS as i32).map(|index| 100_000 + index).collect();
+        assert!(validate_characters_request(&characters_request(true, &oversized)).is_err());
     }
 }
