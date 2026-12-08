@@ -292,7 +292,7 @@ pub async fn ingestCharacters(
     if req.replace_all {
         let keep_ids: Vec<i32> = req.characters.iter().map(|c| c.card_id).collect();
         let res = sqlx::query(
-            "DELETE FROM trainer_characters WHERE account_id = $1 AND NOT (card_id = ANY($2))",
+            "DELETE FROM trainer_trainees WHERE account_id = $1 AND NOT (card_id = ANY($2))",
         )
         .bind(&account_id)
         .bind(&keep_ids)
@@ -304,7 +304,7 @@ pub async fn ingestCharacters(
     for character in &req.characters {
         sqlx::query(
             r#"
-            INSERT INTO trainer_characters (
+            INSERT INTO trainer_trainees (
                 account_id, card_id, talent_level, source, updated_at
             ) VALUES ($1, $2, $3, $4, NOW())
             ON CONFLICT (account_id, card_id) DO UPDATE SET
@@ -322,7 +322,7 @@ pub async fn ingestCharacters(
     }
 
     let total: i64 =
-        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM trainer_characters WHERE account_id = $1")
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM trainer_trainees WHERE account_id = $1")
             .bind(&account_id)
             .fetch_one(&mut *tx)
             .await?;
