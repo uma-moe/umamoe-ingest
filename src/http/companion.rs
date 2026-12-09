@@ -10,10 +10,11 @@ use serde::Serialize;
 use crate::ingest::{self, companion, AppError, Result, VeteranCharacter};
 use crate::types::companion::{
     AchievementsIngestRequest, BatchIngestItem, BatchIngestItemResult, BatchIngestRequest,
-    BatchIngestResponse, CharactersIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
+    BatchIngestResponse, CmCharaStatsIngestRequest, CmResultIngestRequest,
     CompanionIngestResponse, EventRecordIngestRequest, GachaPullsIngestRequest, HeartbeatResponse,
     LohRankingsIngestRequest, LohResultIngestRequest, ProfileIngestRequest,
-    RaceReplayIngestRequest, SupportRosterIngestRequest, TrainingRunIngestRequest,
+    RaceReplayIngestRequest, SupportRosterIngestRequest, TraineesIngestRequest,
+    TrainingRunIngestRequest,
     TrainingRunTurnsIngestRequest, TtCutoffIngestRequest, MAX_BATCH_ITEMS,
 };
 
@@ -396,9 +397,9 @@ async fn executeBatchItem(
             let resp = companion::ingestSupportRoster(&state.db, user_id, account_id, req).await?;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
-        "characters" => {
-            let req: CharactersIngestRequest = parseBatchPayload(item.payload)?;
-            let resp = companion::ingestCharacters(&state.db, user_id, account_id, req).await?;
+        "trainees" => {
+            let req: TraineesIngestRequest = parseBatchPayload(item.payload)?;
+            let resp = companion::ingestTrainees(&state.db, user_id, account_id, req).await?;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
         "cm_result" => {

@@ -7,14 +7,14 @@ use uuid::Uuid;
 use crate::ingest::{isSyncEnabled, lockAccountIngest, resolveAccountId, AppError, Result};
 use crate::r2::{gzipBytes, R2Client};
 use crate::types::companion::{
-    AchievementsIngestRequest, CharactersIngestRequest, CmCharaStatsIngestRequest,
+    AchievementsIngestRequest, CmCharaStatsIngestRequest,
     CmResultIngestRequest, CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest,
     InventorySource,
     GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest, LohResultIngestRequest,
     ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
-    SyncCategory, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
-    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_CHARACTERS, MAX_GACHA_PULLS_BATCH,
-    MAX_ROSTER_CARDS, MAX_TALENT_LEVEL,
+    SyncCategory, TraineesIngestRequest, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
+    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_GACHA_PULLS_BATCH,
+    MAX_ROSTER_CARDS, MAX_TALENT_LEVEL, MAX_TRAINEES,
 };
 
 const MAX_TURNS_BATCH: usize = 200;
@@ -143,17 +143,6 @@ impl InventorySource {
     }
 }
 
-/// Refuses a replace_all upload that would delete more than half of the stored rows.
-/// A list that shrinks that much usually means the companion read it only partly.
-fn refuseLargeShrink(kind: &str, stored: i64, deleted: i64) -> Result<()> {
-    if deleted * 2 > stored {
-        return Err(AppError::BadRequest(format!(
-            "Refusing to replace {kind}: upload would delete {deleted} of {stored} stored rows"
-        )));
-    }
-    Ok(())
-}
-
 pub(crate) fn validateRosterRequest(req: &SupportRosterIngestRequest) -> Result<()> {
     if req.cards.is_empty() {
         return Err(AppError::BadRequest(
@@ -177,6 +166,8 @@ pub(crate) fn validateRosterRequest(req: &SupportRosterIngestRequest) -> Result<
     Ok(())
 }
 
+/// Upserts the owned support cards. Owned cards are never removed in-game, so an upload
+/// never deletes rows: a partial read can only leave cards stale, never wipe them.
 pub async fn ingestSupportRoster(
     db: &PgPool,
     user_id: Uuid,
@@ -190,55 +181,38 @@ pub async fn ingestSupportRoster(
         return Ok(skippedResponse("support_roster"));
     }
 
+    let card_ids: Vec<i32> = req.cards.iter().map(|c| c.support_card_id).collect();
+    let limit_breaks: Vec<i16> = req.cards.iter().map(|c| c.limit_break).collect();
+    let levels: Vec<i16> = req.cards.iter().map(|c| c.level).collect();
+    let experiences: Vec<i32> = req.cards.iter().map(|c| c.experience).collect();
+
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
-    let mut deleted = 0i64;
-    if req.replace_all {
-        let stored: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM trainer_support_roster WHERE account_id = $1",
+    sqlx::query(
+        r#"
+        INSERT INTO trainer_support_roster (
+            account_id, support_card_id, limit_break, level, experience, source, updated_at
         )
-        .bind(&account_id)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let keep_ids: Vec<i32> = req.cards.iter().map(|c| c.support_card_id).collect();
-        let res = sqlx::query(
-            "DELETE FROM trainer_support_roster WHERE account_id = $1 AND NOT (support_card_id = ANY($2))",
-        )
-        .bind(&account_id)
-        .bind(&keep_ids)
-        .execute(&mut *tx)
-        .await?;
-        deleted = res.rows_affected() as i64;
-
-        // Returning early drops the transaction, which rolls the delete back.
-        refuseLargeShrink("support roster", stored, deleted)?;
-    }
-
-    for card in &req.cards {
-        sqlx::query(
-            r#"
-            INSERT INTO trainer_support_roster (
-                account_id, support_card_id, limit_break, level, experience, source, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, NOW())
-            ON CONFLICT (account_id, support_card_id) DO UPDATE SET
-                limit_break = EXCLUDED.limit_break,
-                level = EXCLUDED.level,
-                experience = EXCLUDED.experience,
-                source = EXCLUDED.source,
-                updated_at = NOW()
-            "#,
-        )
-        .bind(&account_id)
-        .bind(card.support_card_id)
-        .bind(card.limit_break)
-        .bind(card.level)
-        .bind(card.experience)
-        .bind(req.source.asStr())
-        .execute(&mut *tx)
-        .await?;
-    }
+        SELECT $1, card.support_card_id, card.limit_break, card.level, card.experience, $6, NOW()
+        FROM UNNEST($2::int4[], $3::int2[], $4::int2[], $5::int4[])
+            AS card(support_card_id, limit_break, level, experience)
+        ON CONFLICT (account_id, support_card_id) DO UPDATE SET
+            limit_break = EXCLUDED.limit_break,
+            level = EXCLUDED.level,
+            experience = EXCLUDED.experience,
+            source = EXCLUDED.source,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&card_ids)
+    .bind(&limit_breaks)
+    .bind(&levels)
+    .bind(&experiences)
+    .bind(req.source.asStr())
+    .execute(&mut *tx)
+    .await?;
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM trainer_support_roster WHERE account_id = $1",
@@ -255,7 +229,7 @@ pub async fn ingestSupportRoster(
         reason: None,
         inserted: req.cards.len() as i64,
         updated: 0,
-        deleted,
+        deleted: 0,
         total,
         id: None,
         r2_key: None,
@@ -264,99 +238,79 @@ pub async fn ingestSupportRoster(
     })
 }
 
-pub(crate) fn validateCharactersRequest(req: &CharactersIngestRequest) -> Result<()> {
-    if req.characters.is_empty() {
+pub(crate) fn validateTraineesRequest(req: &TraineesIngestRequest) -> Result<()> {
+    if req.trainees.is_empty() {
         return Err(AppError::BadRequest(
-            "Character list must not be empty".into(),
+            "Trainee list must not be empty".into(),
         ));
     }
-    if req.characters.len() > MAX_CHARACTERS {
+    if req.trainees.len() > MAX_TRAINEES {
         return Err(AppError::BadRequest(format!(
-            "Character list exceeds maximum of {MAX_CHARACTERS}"
+            "Trainee list exceeds maximum of {MAX_TRAINEES}"
         )));
     }
-    let mut seen = HashSet::with_capacity(req.characters.len());
-    for character in &req.characters {
-        if character.card_id <= 0 {
+    let mut seen = HashSet::with_capacity(req.trainees.len());
+    for trainee in &req.trainees {
+        if trainee.card_id <= 0 {
             return Err(AppError::BadRequest(format!(
                 "Invalid card_id {}",
-                character.card_id
+                trainee.card_id
             )));
         }
-        if !(1..=MAX_TALENT_LEVEL).contains(&character.talent_level) {
+        if !(1..=MAX_TALENT_LEVEL).contains(&trainee.talent_level) {
             return Err(AppError::BadRequest(format!(
                 "Invalid talent_level {} for card_id {}",
-                character.talent_level, character.card_id
+                trainee.talent_level, trainee.card_id
             )));
         }
-        if !seen.insert(character.card_id) {
+        if !seen.insert(trainee.card_id) {
             return Err(AppError::BadRequest(format!(
                 "Duplicate card_id {} in upload",
-                character.card_id
+                trainee.card_id
             )));
         }
     }
     Ok(())
 }
 
-pub async fn ingestCharacters(
+/// Upserts the owned trainees. A trainee can never be un-owned in-game, so an upload
+/// never deletes rows: a partial read can only leave trainees stale, never wipe them.
+pub async fn ingestTrainees(
     db: &PgPool,
     user_id: Uuid,
     requested_account: Option<&str>,
-    req: CharactersIngestRequest,
+    req: TraineesIngestRequest,
 ) -> Result<CompanionIngestResponse> {
-    validateCharactersRequest(&req)?;
+    validateTraineesRequest(&req)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::Trainees).await? {
-        return Ok(skippedResponse("characters"));
+        return Ok(skippedResponse("trainees"));
     }
+
+    let card_ids: Vec<i32> = req.trainees.iter().map(|t| t.card_id).collect();
+    let talent_levels: Vec<i16> = req.trainees.iter().map(|t| t.talent_level).collect();
 
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
-    let mut deleted = 0i64;
-    if req.replace_all {
-        let stored: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM trainer_trainees WHERE account_id = $1",
-        )
-        .bind(&account_id)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let keep_ids: Vec<i32> = req.characters.iter().map(|c| c.card_id).collect();
-        let res = sqlx::query(
-            "DELETE FROM trainer_trainees WHERE account_id = $1 AND NOT (card_id = ANY($2))",
-        )
-        .bind(&account_id)
-        .bind(&keep_ids)
-        .execute(&mut *tx)
-        .await?;
-        deleted = res.rows_affected() as i64;
-
-        // Returning early drops the transaction, which rolls the delete back.
-        refuseLargeShrink("trainees", stored, deleted)?;
-    }
-
-    for character in &req.characters {
-        sqlx::query(
-            r#"
-            INSERT INTO trainer_trainees (
-                account_id, card_id, talent_level, source, updated_at
-            ) VALUES ($1, $2, $3, $4, NOW())
-            ON CONFLICT (account_id, card_id) DO UPDATE SET
+    sqlx::query(
+        r#"
+        INSERT INTO trainer_trainees (account_id, card_id, talent_level, source, updated_at)
+        SELECT $1, trainee.card_id, trainee.talent_level, $4, NOW()
+        FROM UNNEST($2::int4[], $3::int2[]) AS trainee(card_id, talent_level)
+        ON CONFLICT (account_id, card_id) DO UPDATE SET
             talent_level = EXCLUDED.talent_level,
             source = EXCLUDED.source,
             updated_at = NOW()
-            "#,
-        )
-        .bind(&account_id)
-        .bind(character.card_id)
-        .bind(character.talent_level)
-        .bind(req.source.asStr())
-        .execute(&mut *tx)
-        .await?;
-    }
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&card_ids)
+    .bind(&talent_levels)
+    .bind(req.source.asStr())
+    .execute(&mut *tx)
+    .await?;
 
     let total: i64 =
         sqlx::query_scalar("SELECT COUNT(*)::bigint FROM trainer_trainees WHERE account_id = $1")
@@ -370,9 +324,9 @@ pub async fn ingestCharacters(
         status: "ok",
         skipped: false,
         reason: None,
-        inserted: req.characters.len() as i64,
+        inserted: req.trainees.len() as i64,
         updated: 0,
-        deleted,
+        deleted: 0,
         total,
         id: None,
         r2_key: None,
@@ -2158,7 +2112,7 @@ pub async fn ingestEventRecord(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::companion::{CharacterItemInput, SupportRosterItemInput};
+    use crate::types::companion::{SupportRosterItemInput, TraineeItemInput};
 
     fn baseRun(run_mode: RunMode, turn_log: Option<serde_json::Value>) -> TrainingRunIngestRequest {
         TrainingRunIngestRequest {
@@ -2273,9 +2227,8 @@ mod tests {
         );
     }
 
-    fn rosterRequest(replace_all: bool, ids: &[i32]) -> SupportRosterIngestRequest {
+    fn rosterRequest(ids: &[i32]) -> SupportRosterIngestRequest {
         SupportRosterIngestRequest {
-            replace_all,
             source: InventorySource::Memory,
             cards: ids
                 .iter()
@@ -2289,13 +2242,12 @@ mod tests {
         }
     }
 
-    fn charactersRequest(replace_all: bool, ids: &[i32]) -> CharactersIngestRequest {
-        CharactersIngestRequest {
-            replace_all,
+    fn traineesRequest(ids: &[i32]) -> TraineesIngestRequest {
+        TraineesIngestRequest {
             source: InventorySource::Memory,
-            characters: ids
+            trainees: ids
                 .iter()
-                .map(|id| CharacterItemInput {
+                .map(|id| TraineeItemInput {
                     card_id: *id,
                     talent_level: 1,
                 })
@@ -2304,17 +2256,11 @@ mod tests {
     }
 
     #[test]
-    fn anEmptyRosterIsRefusedEvenWhenItAsksToReplace() {
-        assert!(validateRosterRequest(&rosterRequest(true, &[])).is_err());
-        assert!(validateRosterRequest(&rosterRequest(false, &[])).is_err());
-        assert!(validateRosterRequest(&rosterRequest(true, &[30061])).is_ok());
-    }
-
-    #[test]
-    fn anEmptyCharacterListIsRefusedEvenWhenItAsksToReplace() {
-        assert!(validateCharactersRequest(&charactersRequest(true, &[])).is_err());
-        assert!(validateCharactersRequest(&charactersRequest(false, &[])).is_err());
-        assert!(validateCharactersRequest(&charactersRequest(true, &[100101])).is_ok());
+    fn anEmptyUploadIsRefused() {
+        assert!(validateRosterRequest(&rosterRequest(&[])).is_err());
+        assert!(validateRosterRequest(&rosterRequest(&[30061])).is_ok());
+        assert!(validateTraineesRequest(&traineesRequest(&[])).is_err());
+        assert!(validateTraineesRequest(&traineesRequest(&[100101])).is_ok());
     }
 
     #[test]
@@ -2334,41 +2280,41 @@ mod tests {
     }
 
     #[test]
+    fn anOlderCompanionSendingReplaceAllStillParses() {
+        let parsed = serde_json::from_str::<TraineesIngestRequest>(
+            r#"{"replace_all": true, "trainees": [{"card_id": 100101, "talent_level": 1}]}"#,
+        );
+        assert!(parsed.is_ok());
+    }
+
+    #[test]
     fn duplicateAndOversizedUploadsAreRefused() {
-        assert!(validateRosterRequest(&rosterRequest(true, &[30061, 30061])).is_err());
-        assert!(validateCharactersRequest(&charactersRequest(true, &[100101, 100101])).is_err());
-        assert!(validateCharactersRequest(&charactersRequest(true, &[0])).is_err());
+        assert!(validateRosterRequest(&rosterRequest(&[30061, 30061])).is_err());
+        assert!(validateTraineesRequest(&traineesRequest(&[100101, 100101])).is_err());
+        assert!(validateTraineesRequest(&traineesRequest(&[0])).is_err());
 
         let oversized: Vec<i32> = (0..=MAX_ROSTER_CARDS as i32).map(|index| 10_000 + index).collect();
-        assert!(validateRosterRequest(&rosterRequest(true, &oversized)).is_err());
-        let oversized: Vec<i32> = (0..=MAX_CHARACTERS as i32).map(|index| 100_000 + index).collect();
-        assert!(validateCharactersRequest(&charactersRequest(true, &oversized)).is_err());
+        assert!(validateRosterRequest(&rosterRequest(&oversized)).is_err());
+        let oversized: Vec<i32> = (0..=MAX_TRAINEES as i32).map(|index| 100_000 + index).collect();
+        assert!(validateTraineesRequest(&traineesRequest(&oversized)).is_err());
     }
 
     #[test]
     fn anOutOfRangeTalentLevelIsRefused() {
         for level in [0, -1, MAX_TALENT_LEVEL + 1] {
-            let mut req = charactersRequest(true, &[100101]);
-            req.characters[0].talent_level = level;
-            assert!(validateCharactersRequest(&req).is_err());
+            let mut req = traineesRequest(&[100101]);
+            req.trainees[0].talent_level = level;
+            assert!(validateTraineesRequest(&req).is_err());
         }
 
-        let mut req = charactersRequest(true, &[100101]);
-        req.characters[0].talent_level = MAX_TALENT_LEVEL;
-        assert!(validateCharactersRequest(&req).is_ok());
+        let mut req = traineesRequest(&[100101]);
+        req.trainees[0].talent_level = MAX_TALENT_LEVEL;
+        assert!(validateTraineesRequest(&req).is_ok());
     }
 
     #[test]
     fn aMissingTalentLevelDoesNotParse() {
-        let parsed = serde_json::from_str::<CharacterItemInput>(r#"{"card_id": 100101}"#);
+        let parsed = serde_json::from_str::<TraineeItemInput>(r#"{"card_id": 100101}"#);
         assert!(parsed.is_err());
-    }
-
-    #[test]
-    fn aReplaceThatDeletesMostRowsIsRefused() {
-        assert!(refuseLargeShrink("trainees", 300, 299).is_err());
-        assert!(refuseLargeShrink("trainees", 300, 151).is_err());
-        assert!(refuseLargeShrink("trainees", 300, 150).is_ok());
-        assert!(refuseLargeShrink("trainees", 0, 0).is_ok());
     }
 }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
-pub(crate) const MAX_CHARACTERS: usize = 2000;
+pub(crate) const MAX_TRAINEES: usize = 2000;
 pub(crate) const MAX_TALENT_LEVEL: i16 = 5;
 pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
 pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
@@ -152,23 +152,19 @@ pub enum InventorySource {
 #[derive(Debug, Deserialize)]
 pub struct SupportRosterIngestRequest {
     #[serde(default)]
-    pub replace_all: bool,
-    #[serde(default)]
     pub source: InventorySource,
     pub cards: Vec<SupportRosterItemInput>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct CharactersIngestRequest {
-    #[serde(default)]
-    pub replace_all: bool,
+pub struct TraineesIngestRequest {
     #[serde(default)]
     pub source: InventorySource,
-    pub characters: Vec<CharacterItemInput>,
+    pub trainees: Vec<TraineeItemInput>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct CharacterItemInput {
+pub struct TraineeItemInput {
     pub card_id: i32,
     // Required: a missing value would overwrite the stored level on upsert.
     pub talent_level: i16,
