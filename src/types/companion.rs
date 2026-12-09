@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
+pub(crate) const MAX_TRAINEES: usize = 2000;
+pub(crate) const MAX_TALENT_LEVEL: i16 = 5;
 pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
 pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
 pub(crate) const MAX_CM_CHARA_STATS_BATCH: usize = 200;
@@ -73,6 +75,7 @@ pub enum SyncCategory {
     LohResults,
     Events,
     AnonAggregates,
+    Trainees,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +90,8 @@ pub struct CompanionSyncPrefs {
     pub sync_profile_live: bool,
     pub sync_loh_results: bool,
     pub sync_events: bool,
+    #[serde(default = "defaultTrue")]
+    pub sync_trainees: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -152,15 +157,48 @@ pub struct SupportRosterItemInput {
     pub experience: i32,
 }
 
+fn defaultTrue() -> bool {
+    true
+}
+
 fn defaultLevel() -> i16 {
     1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InventorySource {
+    Memory,
+    #[default]
+    Login,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SupportRosterIngestRequest {
     #[serde(default)]
     pub replace_all: bool,
+    #[serde(default)]
+    pub source: InventorySource,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
     pub cards: Vec<SupportRosterItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TraineesIngestRequest {
+    #[serde(default)]
+    pub replace_all: bool,
+    #[serde(default)]
+    pub source: InventorySource,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    pub trainees: Vec<TraineeItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TraineeItemInput {
+    pub card_id: i32,
+    pub talent_level: i16,
 }
 
 #[derive(Debug, Deserialize)]

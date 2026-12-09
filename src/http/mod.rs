@@ -21,11 +21,15 @@ pub fn createRouter(state: AppState) -> Router {
         .route("/ingest/veteran/append", post(ingest::veteranAppend))
         .route("/ingest/profile", post(companion::profile))
         .route("/ingest/support-roster", post(companion::supportRoster))
+        .route("/ingest/trainees", post(companion::trainees))
         .route("/ingest/cm-result", post(companion::cmResult))
         .route("/ingest/achievements", post(companion::achievements))
         .route("/ingest/gacha-pulls", post(companion::gachaPulls))
         .route("/ingest/training-run", post(companion::trainingRun))
-        .route("/ingest/training-run/turn", post(companion::trainingRunTurn))
+        .route(
+            "/ingest/training-run/turn",
+            post(companion::trainingRunTurn),
+        )
         .route("/ingest/race-replay", post(companion::raceReplay))
         .route("/ingest/companion/heartbeat", post(companion::heartbeat))
         .route("/ingest/loh-result", post(companion::lohResult))
@@ -92,6 +96,7 @@ mod tests {
             "/ingest/veteran/append",
             "/ingest/profile",
             "/ingest/support-roster",
+            "/ingest/trainees",
             "/ingest/cm-result",
             "/ingest/achievements",
             "/ingest/gacha-pulls",
