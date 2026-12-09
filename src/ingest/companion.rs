@@ -13,7 +13,7 @@ use crate::types::companion::{
     ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
     SyncCategory, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
     TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_CHARACTERS, MAX_GACHA_PULLS_BATCH,
-    MAX_ROSTER_CARDS,
+    MAX_ROSTER_CARDS, MAX_TALENT_LEVEL,
 };
 
 const MAX_TURNS_BATCH: usize = 200;
@@ -141,6 +141,17 @@ pub(crate) fn validate_source(source: &str) -> Result<()> {
     }
 }
 
+/// Refuses a replace_all upload that would delete more than half of the stored rows.
+/// A list that shrinks that much usually means the companion read it only partly.
+fn refuseLargeShrink(kind: &str, stored: i64, deleted: i64) -> Result<()> {
+    if deleted * 2 > stored {
+        return Err(AppError::BadRequest(format!(
+            "Refusing to replace {kind}: upload would delete {deleted} of {stored} stored rows"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_roster_request(req: &SupportRosterIngestRequest) -> Result<()> {
     validate_source(&req.source)?;
     if req.cards.is_empty() {
@@ -183,6 +194,13 @@ pub async fn ingestSupportRoster(
 
     let mut deleted = 0i64;
     if req.replace_all {
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM trainer_support_roster WHERE account_id = $1",
+        )
+        .bind(&account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
         let keep_ids: Vec<i32> = req.cards.iter().map(|c| c.support_card_id).collect();
         let res = sqlx::query(
             "DELETE FROM trainer_support_roster WHERE account_id = $1 AND NOT (support_card_id = ANY($2))",
@@ -192,6 +210,9 @@ pub async fn ingestSupportRoster(
         .execute(&mut *tx)
         .await?;
         deleted = res.rows_affected() as i64;
+
+        // Returning early drops the transaction, which rolls the delete back.
+        refuseLargeShrink("support roster", stored, deleted)?;
     }
 
     for card in &req.cards {
@@ -262,6 +283,12 @@ pub(crate) fn validate_characters_request(req: &CharactersIngestRequest) -> Resu
                 character.card_id
             )));
         }
+        if !(1..=MAX_TALENT_LEVEL).contains(&character.talent_level) {
+            return Err(AppError::BadRequest(format!(
+                "Invalid talent_level {} for card_id {}",
+                character.talent_level, character.card_id
+            )));
+        }
         if !seen.insert(character.card_id) {
             return Err(AppError::BadRequest(format!(
                 "Duplicate card_id {} in upload",
@@ -290,6 +317,13 @@ pub async fn ingestCharacters(
 
     let mut deleted = 0i64;
     if req.replace_all {
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM trainer_trainees WHERE account_id = $1",
+        )
+        .bind(&account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
         let keep_ids: Vec<i32> = req.characters.iter().map(|c| c.card_id).collect();
         let res = sqlx::query(
             "DELETE FROM trainer_trainees WHERE account_id = $1 AND NOT (card_id = ANY($2))",
@@ -299,6 +333,9 @@ pub async fn ingestCharacters(
         .execute(&mut *tx)
         .await?;
         deleted = res.rows_affected() as i64;
+
+        // Returning early drops the transaction, which rolls the delete back.
+        refuseLargeShrink("trainees", stored, deleted)?;
     }
 
     for character in &req.characters {
@@ -2260,7 +2297,7 @@ mod tests {
                 .iter()
                 .map(|id| CharacterItemInput {
                     card_id: *id,
-                    talent_level: 0,
+                    talent_level: 1,
                 })
                 .collect(),
         }
@@ -2305,5 +2342,32 @@ mod tests {
         assert!(validate_roster_request(&roster_request(true, &oversized)).is_err());
         let oversized: Vec<i32> = (0..=MAX_CHARACTERS as i32).map(|index| 100_000 + index).collect();
         assert!(validate_characters_request(&characters_request(true, &oversized)).is_err());
+    }
+
+    #[test]
+    fn an_out_of_range_talent_level_is_refused() {
+        for level in [0, -1, MAX_TALENT_LEVEL + 1] {
+            let mut req = characters_request(true, &[100101]);
+            req.characters[0].talent_level = level;
+            assert!(validate_characters_request(&req).is_err());
+        }
+
+        let mut req = characters_request(true, &[100101]);
+        req.characters[0].talent_level = MAX_TALENT_LEVEL;
+        assert!(validate_characters_request(&req).is_ok());
+    }
+
+    #[test]
+    fn a_missing_talent_level_does_not_parse() {
+        let parsed = serde_json::from_str::<CharacterItemInput>(r#"{"card_id": 100101}"#);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn a_replace_that_deletes_most_rows_is_refused() {
+        assert!(refuseLargeShrink("trainees", 300, 299).is_err());
+        assert!(refuseLargeShrink("trainees", 300, 151).is_err());
+        assert!(refuseLargeShrink("trainees", 300, 150).is_ok());
+        assert!(refuseLargeShrink("trainees", 0, 0).is_ok());
     }
 }

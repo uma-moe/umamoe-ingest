@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
 pub(crate) const MAX_CHARACTERS: usize = 2000;
+pub(crate) const MAX_TALENT_LEVEL: i16 = 5;
 pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
 pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
 pub(crate) const MAX_BATCH_ITEMS: usize = 100;
@@ -163,7 +164,7 @@ pub struct CharactersIngestRequest {
 #[derive(Debug, Deserialize)]
 pub struct CharacterItemInput {
     pub card_id: i32,
-    #[serde(default)]
+    // Required: a missing value would overwrite the stored level on upsert.
     pub talent_level: i16,
 }
 
