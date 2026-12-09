@@ -134,7 +134,7 @@ pub async fn ingestProfile(
 }
 
 impl InventorySource {
-    /// The value written to the `source` column.
+    /// The value written to `trainer_inventory_sync`.
     fn asStr(self) -> &'static str {
         match self {
             Self::Memory => "memory",
@@ -168,6 +168,7 @@ pub(crate) fn validateRosterRequest(req: &SupportRosterIngestRequest) -> Result<
 
 /// Upserts the owned support cards. Owned cards are never removed in-game, so an upload
 /// never deletes rows: a partial read can only leave cards stale, never wipe them.
+/// A complete upload (`replace_all`) also records its source and time on `trainer_inventory_sync`.
 pub async fn ingestSupportRoster(
     db: &PgPool,
     user_id: Uuid,
@@ -192,17 +193,19 @@ pub async fn ingestSupportRoster(
     sqlx::query(
         r#"
         INSERT INTO trainer_support_roster (
-            account_id, support_card_id, limit_break, level, experience, source, updated_at
+            account_id, support_card_id, limit_break, level, experience, updated_at
         )
-        SELECT $1, card.support_card_id, card.limit_break, card.level, card.experience, $6, NOW()
+        SELECT $1, card.support_card_id, card.limit_break, card.level, card.experience, NOW()
         FROM UNNEST($2::int4[], $3::int2[], $4::int2[], $5::int4[])
             AS card(support_card_id, limit_break, level, experience)
         ON CONFLICT (account_id, support_card_id) DO UPDATE SET
             limit_break = EXCLUDED.limit_break,
             level = EXCLUDED.level,
             experience = EXCLUDED.experience,
-            source = EXCLUDED.source,
             updated_at = NOW()
+        WHERE (trainer_support_roster.limit_break, trainer_support_roster.level,
+               trainer_support_roster.experience)
+            IS DISTINCT FROM (EXCLUDED.limit_break, EXCLUDED.level, EXCLUDED.experience)
         "#,
     )
     .bind(&account_id)
@@ -210,9 +213,24 @@ pub async fn ingestSupportRoster(
     .bind(&limit_breaks)
     .bind(&levels)
     .bind(&experiences)
-    .bind(req.source.asStr())
     .execute(&mut *tx)
     .await?;
+
+    if req.replace_all {
+        sqlx::query(
+            r#"
+            INSERT INTO trainer_inventory_sync (account_id, roster_source, roster_synced_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (account_id) DO UPDATE SET
+                roster_source = EXCLUDED.roster_source,
+                roster_synced_at = EXCLUDED.roster_synced_at
+            "#,
+        )
+        .bind(&account_id)
+        .bind(req.source.asStr())
+        .execute(&mut *tx)
+        .await?;
+    }
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM trainer_support_roster WHERE account_id = $1",
@@ -275,6 +293,7 @@ pub(crate) fn validateTraineesRequest(req: &TraineesIngestRequest) -> Result<()>
 
 /// Upserts the owned trainees. A trainee can never be un-owned in-game, so an upload
 /// never deletes rows: a partial read can only leave trainees stale, never wipe them.
+/// A complete upload (`replace_all`) also records its source and time on `trainer_inventory_sync`.
 pub async fn ingestTrainees(
     db: &PgPool,
     user_id: Uuid,
@@ -296,21 +315,36 @@ pub async fn ingestTrainees(
 
     sqlx::query(
         r#"
-        INSERT INTO trainer_trainees (account_id, card_id, talent_level, source, updated_at)
-        SELECT $1, trainee.card_id, trainee.talent_level, $4, NOW()
+        INSERT INTO trainer_trainees (account_id, card_id, talent_level, updated_at)
+        SELECT $1, trainee.card_id, trainee.talent_level, NOW()
         FROM UNNEST($2::int4[], $3::int2[]) AS trainee(card_id, talent_level)
         ON CONFLICT (account_id, card_id) DO UPDATE SET
             talent_level = EXCLUDED.talent_level,
-            source = EXCLUDED.source,
             updated_at = NOW()
+        WHERE trainer_trainees.talent_level IS DISTINCT FROM EXCLUDED.talent_level
         "#,
     )
     .bind(&account_id)
     .bind(&card_ids)
     .bind(&talent_levels)
-    .bind(req.source.asStr())
     .execute(&mut *tx)
     .await?;
+
+    if req.replace_all {
+        sqlx::query(
+            r#"
+            INSERT INTO trainer_inventory_sync (account_id, trainees_source, trainees_synced_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (account_id) DO UPDATE SET
+                trainees_source = EXCLUDED.trainees_source,
+                trainees_synced_at = EXCLUDED.trainees_synced_at
+            "#,
+        )
+        .bind(&account_id)
+        .bind(req.source.asStr())
+        .execute(&mut *tx)
+        .await?;
+    }
 
     let total: i64 =
         sqlx::query_scalar("SELECT COUNT(*)::bigint FROM trainer_trainees WHERE account_id = $1")
@@ -2229,6 +2263,7 @@ mod tests {
 
     fn rosterRequest(ids: &[i32]) -> SupportRosterIngestRequest {
         SupportRosterIngestRequest {
+            replace_all: true,
             source: InventorySource::Memory,
             cards: ids
                 .iter()
@@ -2244,6 +2279,7 @@ mod tests {
 
     fn traineesRequest(ids: &[i32]) -> TraineesIngestRequest {
         TraineesIngestRequest {
+            replace_all: true,
             source: InventorySource::Memory,
             trainees: ids
                 .iter()
@@ -2277,14 +2313,6 @@ mod tests {
             parse(r#"{"cards": []}"#).unwrap().source,
             InventorySource::Login
         );
-    }
-
-    #[test]
-    fn anOlderCompanionSendingReplaceAllStillParses() {
-        let parsed = serde_json::from_str::<TraineesIngestRequest>(
-            r#"{"replace_all": true, "trainees": [{"card_id": 100101, "talent_level": 1}]}"#,
-        );
-        assert!(parsed.is_ok());
     }
 
     #[test]

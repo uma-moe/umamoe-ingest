@@ -139,7 +139,7 @@ fn defaultLevel() -> i16 {
     1
 }
 
-/// Where the companion read an inventory upload from; stored in the row's `source` column.
+/// Where the companion read an inventory upload from; stamped on `trainer_inventory_sync`.
 /// Older companions send no source, and those uploads come from the login response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +151,10 @@ pub enum InventorySource {
 
 #[derive(Debug, Deserialize)]
 pub struct SupportRosterIngestRequest {
+    /// True when the upload is the complete list. Only a complete list stamps
+    /// `trainer_inventory_sync`; it never deletes rows, since owned items are never removed.
+    #[serde(default)]
+    pub replace_all: bool,
     #[serde(default)]
     pub source: InventorySource,
     pub cards: Vec<SupportRosterItemInput>,
@@ -158,6 +162,10 @@ pub struct SupportRosterIngestRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct TraineesIngestRequest {
+    /// True when the upload is the complete list. Only a complete list stamps
+    /// `trainer_inventory_sync`; it never deletes rows, since owned items are never removed.
+    #[serde(default)]
+    pub replace_all: bool,
     #[serde(default)]
     pub source: InventorySource,
     pub trainees: Vec<TraineeItemInput>,
