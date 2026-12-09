@@ -7,12 +7,14 @@ use uuid::Uuid;
 use crate::ingest::{isSyncEnabled, lockAccountIngest, resolveAccountId, AppError, Result};
 use crate::r2::{gzipBytes, R2Client};
 use crate::types::companion::{
-    AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
-    CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest,
+    AchievementsIngestRequest, CmCharaStatsIngestRequest,
+    CmResultIngestRequest, CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest,
+    InventorySource,
     GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest, LohResultIngestRequest,
     ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
-    SyncCategory, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
-    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_GACHA_PULLS_BATCH, MAX_ROSTER_CARDS,
+    SyncCategory, TraineesIngestRequest, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
+    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_GACHA_PULLS_BATCH,
+    MAX_ROSTER_CARDS, MAX_TALENT_LEVEL, MAX_TRAINEES,
 };
 
 const MAX_TURNS_BATCH: usize = 200;
@@ -131,13 +133,18 @@ pub async fn ingestProfile(
     })
 }
 
-pub async fn ingestSupportRoster(
-    db: &PgPool,
-    user_id: Uuid,
-    requested_account: Option<&str>,
-    req: SupportRosterIngestRequest,
-) -> Result<CompanionIngestResponse> {
-    if req.cards.is_empty() && !req.replace_all {
+impl InventorySource {
+    /// The value written to `trainer_inventory_sync`.
+    fn asStr(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Login => "login",
+        }
+    }
+}
+
+pub(crate) fn validateRosterRequest(req: &SupportRosterIngestRequest) -> Result<()> {
+    if req.cards.is_empty() {
         return Err(AppError::BadRequest(
             "Support roster card list must not be empty".into(),
         ));
@@ -156,54 +163,83 @@ pub async fn ingestSupportRoster(
             )));
         }
     }
+    Ok(())
+}
+
+/// Upserts the owned support cards. Owned cards are never removed in-game, so an upload
+/// never deletes rows: a partial read can only leave cards stale, never wipe them.
+/// A complete upload (`replace_all`) also records its source and time on `trainer_inventory_sync`.
+pub async fn ingestSupportRoster(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: SupportRosterIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    validateRosterRequest(&req)?;
+    let region = normalizeRegion(&req.region)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::SupportRoster).await? {
         return Ok(skippedResponse("support_roster"));
     }
 
+    let card_ids: Vec<i32> = req.cards.iter().map(|c| c.support_card_id).collect();
+    let limit_breaks: Vec<i16> = req.cards.iter().map(|c| c.limit_break).collect();
+    let levels: Vec<i16> = req.cards.iter().map(|c| c.level).collect();
+    let experiences: Vec<i32> = req.cards.iter().map(|c| c.experience).collect();
+
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
-    let mut deleted = 0i64;
-    if req.replace_all {
-        let keep_ids: Vec<i32> = req.cards.iter().map(|c| c.support_card_id).collect();
-        let res = sqlx::query(
-            "DELETE FROM trainer_support_roster WHERE account_id = $1 AND NOT (support_card_id = ANY($2))",
+    sqlx::query(
+        r#"
+        INSERT INTO trainer_support_roster (
+            account_id, region, support_card_id, limit_break, level, experience, updated_at
         )
-        .bind(&account_id)
-        .bind(&keep_ids)
-        .execute(&mut *tx)
-        .await?;
-        deleted = res.rows_affected() as i64;
-    }
+        SELECT $1, $6, card.support_card_id, card.limit_break, card.level, card.experience, NOW()
+        FROM UNNEST($2::int4[], $3::int2[], $4::int2[], $5::int4[])
+            AS card(support_card_id, limit_break, level, experience)
+        ON CONFLICT (account_id, region, support_card_id) DO UPDATE SET
+            limit_break = EXCLUDED.limit_break,
+            level = EXCLUDED.level,
+            experience = EXCLUDED.experience,
+            updated_at = NOW()
+        WHERE (trainer_support_roster.limit_break, trainer_support_roster.level,
+               trainer_support_roster.experience)
+            IS DISTINCT FROM (EXCLUDED.limit_break, EXCLUDED.level, EXCLUDED.experience)
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&card_ids)
+    .bind(&limit_breaks)
+    .bind(&levels)
+    .bind(&experiences)
+    .bind(&region)
+    .execute(&mut *tx)
+    .await?;
 
-    for card in &req.cards {
+    if req.replace_all {
         sqlx::query(
             r#"
-            INSERT INTO trainer_support_roster (
-                account_id, support_card_id, limit_break, level, experience, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, NOW())
-            ON CONFLICT (account_id, support_card_id) DO UPDATE SET
-                limit_break = EXCLUDED.limit_break,
-                level = EXCLUDED.level,
-                experience = EXCLUDED.experience,
-                updated_at = NOW()
+            INSERT INTO trainer_inventory_sync (account_id, region, roster_source, roster_synced_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (account_id, region) DO UPDATE SET
+                roster_source = EXCLUDED.roster_source,
+                roster_synced_at = EXCLUDED.roster_synced_at
             "#,
         )
         .bind(&account_id)
-        .bind(card.support_card_id)
-        .bind(card.limit_break)
-        .bind(card.level)
-        .bind(card.experience)
+        .bind(&region)
+        .bind(req.source.asStr())
         .execute(&mut *tx)
         .await?;
     }
 
     let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM trainer_support_roster WHERE account_id = $1",
+        "SELECT COUNT(*)::bigint FROM trainer_support_roster WHERE account_id = $1 AND region = $2",
     )
     .bind(&account_id)
+    .bind(&region)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -215,7 +251,126 @@ pub async fn ingestSupportRoster(
         reason: None,
         inserted: req.cards.len() as i64,
         updated: 0,
-        deleted,
+        deleted: 0,
+        total,
+        id: None,
+        r2_key: None,
+        r2_prefix: None,
+        r2_turns_prefix: None,
+    })
+}
+
+pub(crate) fn validateTraineesRequest(req: &TraineesIngestRequest) -> Result<()> {
+    if req.trainees.is_empty() {
+        return Err(AppError::BadRequest(
+            "Trainee list must not be empty".into(),
+        ));
+    }
+    if req.trainees.len() > MAX_TRAINEES {
+        return Err(AppError::BadRequest(format!(
+            "Trainee list exceeds maximum of {MAX_TRAINEES}"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(req.trainees.len());
+    for trainee in &req.trainees {
+        if trainee.card_id <= 0 {
+            return Err(AppError::BadRequest(format!(
+                "Invalid card_id {}",
+                trainee.card_id
+            )));
+        }
+        if !(1..=MAX_TALENT_LEVEL).contains(&trainee.talent_level) {
+            return Err(AppError::BadRequest(format!(
+                "Invalid talent_level {} for card_id {}",
+                trainee.talent_level, trainee.card_id
+            )));
+        }
+        if !seen.insert(trainee.card_id) {
+            return Err(AppError::BadRequest(format!(
+                "Duplicate card_id {} in upload",
+                trainee.card_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Upserts the owned trainees. A trainee can never be un-owned in-game, so an upload
+/// never deletes rows: a partial read can only leave trainees stale, never wipe them.
+/// A complete upload (`replace_all`) also records its source and time on `trainer_inventory_sync`.
+pub async fn ingestTrainees(
+    db: &PgPool,
+    user_id: Uuid,
+    requested_account: Option<&str>,
+    req: TraineesIngestRequest,
+) -> Result<CompanionIngestResponse> {
+    validateTraineesRequest(&req)?;
+    let region = normalizeRegion(&req.region)?;
+
+    let account_id = resolveAccountId(db, user_id, requested_account).await?;
+    if !isSyncEnabled(db, &account_id, SyncCategory::Trainees).await? {
+        return Ok(skippedResponse("trainees"));
+    }
+
+    let card_ids: Vec<i32> = req.trainees.iter().map(|t| t.card_id).collect();
+    let talent_levels: Vec<i16> = req.trainees.iter().map(|t| t.talent_level).collect();
+
+    let mut tx = db.begin().await?;
+    lockAccountIngest(&mut tx, &account_id).await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO trainer_trainees (account_id, region, card_id, talent_level, updated_at)
+        SELECT $1, $4, trainee.card_id, trainee.talent_level, NOW()
+        FROM UNNEST($2::int4[], $3::int2[]) AS trainee(card_id, talent_level)
+        ON CONFLICT (account_id, region, card_id) DO UPDATE SET
+            talent_level = EXCLUDED.talent_level,
+            updated_at = NOW()
+        WHERE trainer_trainees.talent_level IS DISTINCT FROM EXCLUDED.talent_level
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&card_ids)
+    .bind(&talent_levels)
+    .bind(&region)
+    .execute(&mut *tx)
+    .await?;
+
+    if req.replace_all {
+        sqlx::query(
+            r#"
+            INSERT INTO trainer_inventory_sync (
+                account_id, region, trainees_source, trainees_synced_at
+            ) VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (account_id, region) DO UPDATE SET
+                trainees_source = EXCLUDED.trainees_source,
+                trainees_synced_at = EXCLUDED.trainees_synced_at
+            "#,
+        )
+        .bind(&account_id)
+        .bind(&region)
+        .bind(req.source.asStr())
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM trainer_trainees WHERE account_id = $1 AND region = $2",
+    )
+    .bind(&account_id)
+    .bind(&region)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(CompanionIngestResponse {
+        status: "ok",
+        skipped: false,
+        reason: None,
+        inserted: req.trainees.len() as i64,
+        updated: 0,
+        deleted: 0,
         total,
         id: None,
         r2_key: None,
@@ -559,11 +714,7 @@ pub fn extractTurnItemsFromTurnLog(turn_log: &serde_json::Value) -> Vec<Training
     }]
 }
 
-async fn uploadGzipJson(
-    client: &R2Client,
-    key: &str,
-    value: &serde_json::Value,
-) -> Result<i64> {
+async fn uploadGzipJson(client: &R2Client, key: &str, value: &serde_json::Value) -> Result<i64> {
     let json_bytes = serde_json::to_vec(value)
         .map_err(|e| AppError::Internal(format!("Failed to serialize R2 JSON: {e}")))?;
     let gz_bytes = gzipBytes(&json_bytes)
@@ -744,7 +895,9 @@ pub async fn ingestTrainingRunTurns(
     let prefix = existing
         .as_ref()
         .and_then(|e| e.r2_prefix.clone())
-        .unwrap_or_else(|| runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, req.run_id));
+        .unwrap_or_else(|| {
+            runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, req.run_id)
+        });
     let turns_prefix = existing
         .as_ref()
         .and_then(|e| e.r2_turns_prefix.clone())
@@ -787,17 +940,11 @@ pub async fn ingestTrainingRunTurns(
     let prev_turn_count = existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
     let prev_last_turn = existing.as_ref().and_then(|e| e.last_turn).unwrap_or(0);
     let new_last_turn = prev_last_turn.max(max_turn);
-    let new_turn_count = prev_turn_count
-        .max(turns.len() as i32)
-        .max(new_last_turn);
+    let new_turn_count = prev_turn_count.max(turns.len() as i32).max(new_last_turn);
 
-    let final_stats = req
-        .final_stats
-        .unwrap_or_else(|| serde_json::json!({}));
+    let final_stats = req.final_stats.unwrap_or_else(|| serde_json::json!({}));
     let deck = req.deck.unwrap_or_else(|| serde_json::json!([]));
-    let summary_metrics = req
-        .summary_metrics
-        .unwrap_or_else(|| serde_json::json!({}));
+    let summary_metrics = req.summary_metrics.unwrap_or_else(|| serde_json::json!({}));
 
     let db_result: Result<()> = async {
         let mut tx = db.begin().await?;
@@ -953,10 +1100,7 @@ pub async fn ingestTrainingRun(
                     .unwrap_or_else(|| runTurnsPrefix(&prefix));
                 let meta_key = runMetaKey(&prefix);
 
-                let mut total_size = existing
-                    .as_ref()
-                    .and_then(|e| e.r2_size_bytes)
-                    .unwrap_or(0);
+                let mut total_size = existing.as_ref().and_then(|e| e.r2_size_bytes).unwrap_or(0);
                 let mut uploaded_turn_keys = Vec::new();
                 let mut extracted_count = 0i32;
                 let mut max_extracted_turn = 0i32;
@@ -1356,6 +1500,7 @@ pub async fn getHeartbeat(
         sync_profile_live: bool,
         sync_loh_results: bool,
         sync_events: bool,
+        sync_trainees: bool,
         allow_anon_aggregates: bool,
         updated_at: chrono::DateTime<Utc>,
     }
@@ -1364,7 +1509,7 @@ pub async fn getHeartbeat(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               sync_loh_results, sync_events, allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,
@@ -1385,6 +1530,7 @@ pub async fn getHeartbeat(
             sync_profile_live: r.sync_profile_live,
             sync_loh_results: r.sync_loh_results,
             sync_events: r.sync_events,
+            sync_trainees: r.sync_trainees,
             allow_anon_aggregates: r.allow_anon_aggregates,
             updated_at: r.updated_at,
         },
@@ -1399,6 +1545,7 @@ pub async fn getHeartbeat(
             sync_profile_live: true,
             sync_loh_results: true,
             sync_events: true,
+            sync_trainees: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         },
@@ -1416,7 +1563,9 @@ fn normalizeRegion(raw: &str) -> Result<String> {
     match val.as_str() {
         "" => Ok("global".to_string()),
         "global" | "jp" => Ok(val),
-        _ => Err(AppError::BadRequest("region must be 'global' or 'jp'".into())),
+        _ => Err(AppError::BadRequest(
+            "region must be 'global' or 'jp'".into(),
+        )),
     }
 }
 
@@ -2007,6 +2156,7 @@ pub async fn ingestEventRecord(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::companion::{SupportRosterItemInput, TraineeItemInput};
 
     fn baseRun(run_mode: RunMode, turn_log: Option<serde_json::Value>) -> TrainingRunIngestRequest {
         TrainingRunIngestRequest {
@@ -2037,14 +2187,16 @@ mod tests {
     fn manualVsIndependentRunValidationIsStrict() {
         assert!(validateTrainingRunPayload(&baseRun(RunMode::Manual, None), false).is_err());
         assert!(validateTrainingRunPayload(&baseRun(RunMode::Manual, None), true).is_ok());
-        assert!(
-            validateTrainingRunPayload(&baseRun(RunMode::Manual, Some(serde_json::Value::Null)), false)
-                .is_err()
-        );
-        assert!(
-            validateTrainingRunPayload(&baseRun(RunMode::Manual, Some(serde_json::json!([1]))), false)
-                .is_ok()
-        );
+        assert!(validateTrainingRunPayload(
+            &baseRun(RunMode::Manual, Some(serde_json::Value::Null)),
+            false
+        )
+        .is_err());
+        assert!(validateTrainingRunPayload(
+            &baseRun(RunMode::Manual, Some(serde_json::json!([1]))),
+            false
+        )
+        .is_ok());
 
         assert!(validateTrainingRunPayload(&baseRun(RunMode::Independent, None), false).is_ok());
         assert!(validateTrainingRunPayload(
@@ -2070,8 +2222,14 @@ mod tests {
         assert_eq!(runMetaKey(&manual), format!("{manual}/run.json.gz"));
         let turns_dir = runTurnsPrefix(&manual);
         assert_eq!(turns_dir, format!("{manual}/turns/"));
-        assert_eq!(runTurnKey(&turns_dir, 1), format!("{manual}/turns/001.json.gz"));
-        assert_eq!(runTurnKey(&turns_dir, 78), format!("{manual}/turns/078.json.gz"));
+        assert_eq!(
+            runTurnKey(&turns_dir, 1),
+            format!("{manual}/turns/001.json.gz")
+        );
+        assert_eq!(
+            runTurnKey(&turns_dir, 78),
+            format!("{manual}/turns/078.json.gz")
+        );
     }
 
     #[test]
@@ -2107,6 +2265,96 @@ mod tests {
             estimateTtClassPlayers("global", 5, 3000, 7000, 7001, None),
             Some(10_000)
         );
-        assert_eq!(estimateTtClassPlayers("global", 7, 100, 100, 100, None), None);
+        assert_eq!(
+            estimateTtClassPlayers("global", 7, 100, 100, 100, None),
+            None
+        );
+    }
+
+    fn rosterRequest(ids: &[i32]) -> SupportRosterIngestRequest {
+        SupportRosterIngestRequest {
+            replace_all: true,
+            source: InventorySource::Memory,
+            region: "global".to_string(),
+            cards: ids
+                .iter()
+                .map(|id| SupportRosterItemInput {
+                    support_card_id: *id,
+                    limit_break: 0,
+                    level: 1,
+                    experience: 0,
+                })
+                .collect(),
+        }
+    }
+
+    fn traineesRequest(ids: &[i32]) -> TraineesIngestRequest {
+        TraineesIngestRequest {
+            replace_all: true,
+            source: InventorySource::Memory,
+            region: "global".to_string(),
+            trainees: ids
+                .iter()
+                .map(|id| TraineeItemInput {
+                    card_id: *id,
+                    talent_level: 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn anEmptyUploadIsRefused() {
+        assert!(validateRosterRequest(&rosterRequest(&[])).is_err());
+        assert!(validateRosterRequest(&rosterRequest(&[30061])).is_ok());
+        assert!(validateTraineesRequest(&traineesRequest(&[])).is_err());
+        assert!(validateTraineesRequest(&traineesRequest(&[100101])).is_ok());
+    }
+
+    #[test]
+    fn anUnknownInventorySourceDoesNotParse() {
+        let parse = |json: &str| serde_json::from_str::<SupportRosterIngestRequest>(json);
+
+        assert!(parse(r#"{"source": "guessed", "cards": []}"#).is_err());
+        assert!(parse(r#"{"source": "", "cards": []}"#).is_err());
+        assert_eq!(
+            parse(r#"{"source": "memory", "cards": []}"#).unwrap().source,
+            InventorySource::Memory
+        );
+        assert_eq!(
+            parse(r#"{"cards": []}"#).unwrap().source,
+            InventorySource::Login
+        );
+    }
+
+    #[test]
+    fn duplicateAndOversizedUploadsAreRefused() {
+        assert!(validateRosterRequest(&rosterRequest(&[30061, 30061])).is_err());
+        assert!(validateTraineesRequest(&traineesRequest(&[100101, 100101])).is_err());
+        assert!(validateTraineesRequest(&traineesRequest(&[0])).is_err());
+
+        let oversized: Vec<i32> = (0..=MAX_ROSTER_CARDS as i32).map(|index| 10_000 + index).collect();
+        assert!(validateRosterRequest(&rosterRequest(&oversized)).is_err());
+        let oversized: Vec<i32> = (0..=MAX_TRAINEES as i32).map(|index| 100_000 + index).collect();
+        assert!(validateTraineesRequest(&traineesRequest(&oversized)).is_err());
+    }
+
+    #[test]
+    fn anOutOfRangeTalentLevelIsRefused() {
+        for level in [0, -1, MAX_TALENT_LEVEL + 1] {
+            let mut req = traineesRequest(&[100101]);
+            req.trainees[0].talent_level = level;
+            assert!(validateTraineesRequest(&req).is_err());
+        }
+
+        let mut req = traineesRequest(&[100101]);
+        req.trainees[0].talent_level = MAX_TALENT_LEVEL;
+        assert!(validateTraineesRequest(&req).is_ok());
+    }
+
+    #[test]
+    fn aMissingTalentLevelDoesNotParse() {
+        let parsed = serde_json::from_str::<TraineeItemInput>(r#"{"card_id": 100101}"#);
+        assert!(parsed.is_err());
     }
 }

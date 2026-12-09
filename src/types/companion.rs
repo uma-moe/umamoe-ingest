@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
+pub(crate) const MAX_TRAINEES: usize = 2000;
+pub(crate) const MAX_TALENT_LEVEL: i16 = 5;
 pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
 pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
 pub(crate) const MAX_BATCH_ITEMS: usize = 100;
@@ -47,6 +49,7 @@ pub enum SyncCategory {
     LohResults,
     Events,
     AnonAggregates,
+    Trainees,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +64,8 @@ pub struct CompanionSyncPrefs {
     pub sync_profile_live: bool,
     pub sync_loh_results: bool,
     pub sync_events: bool,
+    #[serde(default = "defaultTrue")]
+    pub sync_trainees: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -126,15 +131,57 @@ pub struct SupportRosterItemInput {
     pub experience: i32,
 }
 
+fn defaultTrue() -> bool {
+    true
+}
+
 fn defaultLevel() -> i16 {
     1
 }
 
+/// Where the companion read an inventory upload from; stamped on `trainer_inventory_sync`.
+/// Older companions send no source, and those uploads come from the login response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InventorySource {
+    Memory,
+    #[default]
+    Login,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SupportRosterIngestRequest {
+    /// True when the upload is the complete list. Only a complete list stamps
+    /// `trainer_inventory_sync`; it never deletes rows, since owned items are never removed.
     #[serde(default)]
     pub replace_all: bool,
+    #[serde(default)]
+    pub source: InventorySource,
+    /// Server region; a Global and a JP account can share an account id.
+    #[serde(default = "defaultRegion")]
+    pub region: String,
     pub cards: Vec<SupportRosterItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TraineesIngestRequest {
+    /// True when the upload is the complete list. Only a complete list stamps
+    /// `trainer_inventory_sync`; it never deletes rows, since owned items are never removed.
+    #[serde(default)]
+    pub replace_all: bool,
+    #[serde(default)]
+    pub source: InventorySource,
+    /// Server region; a Global and a JP account can share an account id.
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    pub trainees: Vec<TraineeItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TraineeItemInput {
+    pub card_id: i32,
+    // Required: a missing value would overwrite the stored level on upsert.
+    pub talent_level: i16,
 }
 
 #[derive(Debug, Deserialize)]
