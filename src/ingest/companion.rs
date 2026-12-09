@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, Timelike, Utc};
 use sqlx::PgPool;
@@ -12,10 +12,187 @@ use crate::types::companion::{
     GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest, LohResultIngestRequest,
     ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
     SyncCategory, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
-    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_GACHA_PULLS_BATCH, MAX_ROSTER_CARDS,
+    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_ACHIEVEMENT_META_BYTES,
+    MAX_CM_CHARA_STATS_BATCH, MAX_CM_HISTORY_BYTES, MAX_CM_TEAM_BYTES, MAX_EVENT_DETAILS_BYTES,
+    MAX_EVENT_RANKING_PAYLOAD_BYTES, MAX_EVENT_RANKING_SNAPSHOTS_BATCH, MAX_GACHA_PULLS_BATCH,
+    MAX_JSONB_DEPTH, MAX_LOH_BORDERS_BATCH, MAX_LOH_CHARA_STATS_BATCH, MAX_LOH_FINAL_INFO_BYTES,
+    MAX_LOH_HONOR_DATA_BYTES, MAX_LOH_INSPECTED_CHARAS_BYTES, MAX_LOH_PAST_RESULTS_BATCH,
+    MAX_LOH_RACE_HISTORY_BYTES, MAX_LOH_RANKING_ENTRIES_BATCH, MAX_LOH_TEAM_BYTES,
+    MAX_LOH_TEAM_MEMBERS_BYTES, MAX_LOH_TRAINED_CHARA_BYTES, MAX_REPLAY_SUMMARY_BYTES,
+    MAX_ROSTER_CARDS, MAX_RUN_DECK_BYTES, MAX_RUN_FINAL_STATS_BYTES, MAX_RUN_PARENTS_BYTES,
+    MAX_RUN_SPARKS_BYTES, MAX_RUN_SUMMARY_METRICS_BYTES,
 };
 
 const MAX_TURNS_BATCH: usize = 200;
+
+const COMPACT_TRAINED_CHARA_KEYS: &[&str] = &[
+    "trained_chara_id",
+    "card_id",
+    "rarity",
+    "talent_level",
+    "rank_score",
+    "rank",
+    "speed",
+    "stamina",
+    "power",
+    "guts",
+    "wiz",
+    "running_style",
+    "proper_distance_short",
+    "proper_distance_mile",
+    "proper_distance_middle",
+    "proper_distance_long",
+    "proper_running_style_nige",
+    "proper_running_style_senko",
+    "proper_running_style_sashi",
+    "proper_running_style_oikomi",
+    "proper_ground_turf",
+    "proper_ground_dirt",
+    "skill_ids",
+];
+
+const REDUNDANT_ACHIEVEMENT_KEYS: &[&str] = &[
+    "item_id",
+    "achievement_id",
+    "title_id",
+    "trophy_id",
+    "unlocked_at",
+    "kind",
+];
+
+fn jsonDepth(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => {
+            1 + items.iter().map(jsonDepth).max().unwrap_or(0)
+        }
+        serde_json::Value::Object(map) => {
+            1 + map.values().map(jsonDepth).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+pub(crate) fn validateJsonbSize(
+    field: &str,
+    value: &serde_json::Value,
+    max_bytes: usize,
+) -> Result<()> {
+    if jsonDepth(value) > MAX_JSONB_DEPTH {
+        return Err(AppError::BadRequest(format!(
+            "{field} exceeds maximum nesting depth of {MAX_JSONB_DEPTH}"
+        )));
+    }
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| AppError::BadRequest(format!("Invalid JSON in {field}: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err(AppError::BadRequest(format!(
+            "{field} exceeds maximum size of {max_bytes} bytes (got {} bytes)",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn compactAchievementMeta(
+    kind: &str,
+    raw: &serde_json::Value,
+) -> serde_json::Value {
+    let Some(obj) = raw.as_object() else {
+        return serde_json::json!({});
+    };
+    match kind {
+        "title" => {
+            let step = obj
+                .get("step")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|&v| v > 0);
+            match step {
+                Some(v) => serde_json::json!({ "step": v }),
+                None => serde_json::json!({}),
+            }
+        }
+        "trophy" => {
+            let mut ids = BTreeSet::new();
+            if let Some(arr) = obj.get("chara_ids").and_then(serde_json::Value::as_array) {
+                for entry in arr {
+                    if let Some(id) = entry.as_i64().filter(|&v| v > 0) {
+                        ids.insert(id);
+                    }
+                }
+            }
+            if ids.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({ "chara_ids": ids.into_iter().collect::<Vec<_>>() })
+            }
+        }
+        _ => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in obj {
+                if REDUNDANT_ACHIEVEMENT_KEYS.contains(&k.as_str()) || v.is_null() {
+                    continue;
+                }
+                out.insert(k.clone(), v.clone());
+            }
+            serde_json::Value::Object(out)
+        }
+    }
+}
+
+pub(crate) fn compactTrainedCharaSummary(raw: &serde_json::Value) -> serde_json::Value {
+    let Some(obj) = raw.as_object() else {
+        return serde_json::json!({});
+    };
+    if obj.is_empty() {
+        return serde_json::json!({});
+    }
+    let mut out = serde_json::Map::new();
+    for &key in COMPACT_TRAINED_CHARA_KEYS {
+        if let Some(val) = obj.get(key) {
+            if !val.is_null() {
+                out.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+    if let Some(skills) = obj.get("skill_array").and_then(serde_json::Value::as_array) {
+        let mut compact_skills = Vec::with_capacity(skills.len());
+        for sk in skills {
+            if let Some(sk_obj) = sk.as_object() {
+                let skill_id = sk_obj.get("skill_id").and_then(serde_json::Value::as_i64);
+                let level = sk_obj.get("level").and_then(serde_json::Value::as_i64);
+                if let Some(sid) = skill_id {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("skill_id".to_string(), serde_json::json!(sid));
+                    if let Some(lv) = level {
+                        entry.insert("level".to_string(), serde_json::json!(lv));
+                    }
+                    compact_skills.push(serde_json::Value::Object(entry));
+                }
+            } else if let Some(sid) = sk.as_i64() {
+                compact_skills.push(serde_json::json!(sid));
+            }
+        }
+        if !compact_skills.is_empty() {
+            out.insert(
+                "skill_array".to_string(),
+                serde_json::Value::Array(compact_skills),
+            );
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+pub(crate) fn compactInspectedCharas(raw: &serde_json::Value) -> serde_json::Value {
+    let Some(arr) = raw.as_array() else {
+        return serde_json::json!([]);
+    };
+    let compacted: Vec<serde_json::Value> = arr
+        .iter()
+        .map(compactTrainedCharaSummary)
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        .collect();
+    serde_json::Value::Array(compacted)
+}
 
 fn skippedResponse(category: &str) -> CompanionIngestResponse {
     CompanionIngestResponse {
@@ -178,26 +355,44 @@ pub async fn ingestSupportRoster(
         deleted = res.rows_affected() as i64;
     }
 
-    for card in &req.cards {
-        sqlx::query(
+    let mut upserted = 0i64;
+    if !req.cards.is_empty() {
+        let mut card_ids = Vec::with_capacity(req.cards.len());
+        let mut limit_breaks = Vec::with_capacity(req.cards.len());
+        let mut levels = Vec::with_capacity(req.cards.len());
+        let mut experiences = Vec::with_capacity(req.cards.len());
+        for card in &req.cards {
+            card_ids.push(card.support_card_id);
+            limit_breaks.push(card.limit_break);
+            levels.push(card.level);
+            experiences.push(card.experience);
+        }
+
+        let res = sqlx::query(
             r#"
             INSERT INTO trainer_support_roster (
                 account_id, support_card_id, limit_break, level, experience, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, NOW())
+            )
+            SELECT $1, cid, lb, lv, exp, NOW()
+            FROM UNNEST($2::int4[], $3::int2[], $4::int2[], $5::int4[]) AS t(cid, lb, lv, exp)
             ON CONFLICT (account_id, support_card_id) DO UPDATE SET
                 limit_break = EXCLUDED.limit_break,
                 level = EXCLUDED.level,
                 experience = EXCLUDED.experience,
                 updated_at = NOW()
+            WHERE trainer_support_roster.limit_break IS DISTINCT FROM EXCLUDED.limit_break
+               OR trainer_support_roster.level IS DISTINCT FROM EXCLUDED.level
+               OR trainer_support_roster.experience IS DISTINCT FROM EXCLUDED.experience
             "#,
         )
         .bind(&account_id)
-        .bind(card.support_card_id)
-        .bind(card.limit_break)
-        .bind(card.level)
-        .bind(card.experience)
+        .bind(&card_ids)
+        .bind(&limit_breaks)
+        .bind(&levels)
+        .bind(&experiences)
         .execute(&mut *tx)
         .await?;
+        upserted = res.rows_affected() as i64;
     }
 
     let total: i64 = sqlx::query_scalar(
@@ -213,7 +408,7 @@ pub async fn ingestSupportRoster(
         status: "ok",
         skipped: false,
         reason: None,
-        inserted: req.cards.len() as i64,
+        inserted: upserted,
         updated: 0,
         deleted,
         total,
@@ -233,6 +428,7 @@ pub async fn ingestCmResult(
     if req.league.trim().is_empty() || req.league.len() > 32 {
         return Err(AppError::BadRequest("Invalid CM league".into()));
     }
+    validateJsonbSize("team_json", &req.team_json, MAX_CM_TEAM_BYTES)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::CmResults).await? {
@@ -243,7 +439,7 @@ pub async fn ingestCmResult(
     lockAccountIngest(&mut tx, &account_id).await?;
 
     let recorded_at = req.recorded_at.unwrap_or_else(Utc::now);
-    sqlx::query(
+    let res = sqlx::query(
         r#"
         INSERT INTO trainer_cm_results (
             account_id, cm_id, round_no, league, group_id,
@@ -258,6 +454,12 @@ pub async fn ingestCmResult(
             team_json = EXCLUDED.team_json,
             recorded_at = EXCLUDED.recorded_at,
             updated_at = NOW()
+        WHERE trainer_cm_results.league IS DISTINCT FROM EXCLUDED.league
+           OR trainer_cm_results.group_id IS DISTINCT FROM EXCLUDED.group_id
+           OR trainer_cm_results.wins IS DISTINCT FROM EXCLUDED.wins
+           OR trainer_cm_results.losses IS DISTINCT FROM EXCLUDED.losses
+           OR trainer_cm_results.final_rank IS DISTINCT FROM EXCLUDED.final_rank
+           OR trainer_cm_results.team_json IS DISTINCT FROM EXCLUDED.team_json
         "#,
     )
     .bind(&account_id)
@@ -274,12 +476,13 @@ pub async fn ingestCmResult(
     .await?;
 
     tx.commit().await?;
+    let changed = res.rows_affected() as i64;
 
     Ok(CompanionIngestResponse {
         status: "ok",
         skipped: false,
         reason: None,
-        inserted: 1,
+        inserted: changed,
         updated: 0,
         deleted: 0,
         total: 1,
@@ -306,12 +509,38 @@ pub async fn ingestAchievements(
             "Achievement batch exceeds maximum of {MAX_ACHIEVEMENTS_BATCH} items"
         )));
     }
+    struct CompactAchievementRow {
+        meta: serde_json::Value,
+        unlocked_at: Option<DateTime<Utc>>,
+    }
+
+    let mut deduped: BTreeMap<(String, i32), CompactAchievementRow> = BTreeMap::new();
     for item in &req.items {
         if !matches!(item.kind.as_str(), "title" | "trophy" | "achievement") {
             return Err(AppError::BadRequest(format!(
                 "Invalid achievement kind '{}': expected title, trophy, or achievement",
                 item.kind
             )));
+        }
+        let compact_meta = compactAchievementMeta(&item.kind, &item.meta_json);
+        validateJsonbSize("meta_json", &compact_meta, MAX_ACHIEVEMENT_META_BYTES)?;
+        let key = (item.kind.clone(), item.item_id);
+        match deduped.get_mut(&key) {
+            Some(existing) => {
+                existing.meta = compact_meta;
+                if existing.unlocked_at.is_none() {
+                    existing.unlocked_at = item.unlocked_at;
+                }
+            }
+            None => {
+                deduped.insert(
+                    key,
+                    CompactAchievementRow {
+                        meta: compact_meta,
+                        unlocked_at: item.unlocked_at,
+                    },
+                );
+            }
         }
     }
 
@@ -320,29 +549,44 @@ pub async fn ingestAchievements(
         return Ok(skippedResponse("achievements"));
     }
 
+    let mut kinds = Vec::with_capacity(deduped.len());
+    let mut item_ids = Vec::with_capacity(deduped.len());
+    let mut metas = Vec::with_capacity(deduped.len());
+    let mut unlocked_ats = Vec::with_capacity(deduped.len());
+    for ((kind, item_id), row) in deduped {
+        kinds.push(kind);
+        item_ids.push(item_id);
+        metas.push(row.meta);
+        unlocked_ats.push(row.unlocked_at);
+    }
+
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
-    for item in &req.items {
-        sqlx::query(
-            r#"
-            INSERT INTO trainer_achievements (
-                account_id, kind, item_id, meta_json, unlocked_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, NOW())
-            ON CONFLICT (account_id, kind, item_id) DO UPDATE SET
-                meta_json = EXCLUDED.meta_json,
-                unlocked_at = COALESCE(EXCLUDED.unlocked_at, trainer_achievements.unlocked_at),
-                updated_at = NOW()
-            "#,
+    let res = sqlx::query(
+        r#"
+        INSERT INTO trainer_achievements (
+            account_id, kind, item_id, meta_json, unlocked_at, updated_at
         )
-        .bind(&account_id)
-        .bind(&item.kind)
-        .bind(item.item_id)
-        .bind(&item.meta_json)
-        .bind(item.unlocked_at)
-        .execute(&mut *tx)
-        .await?;
-    }
+        SELECT $1, kind, item_id, meta_json, unlocked_at, NOW()
+        FROM UNNEST($2::text[], $3::int4[], $4::jsonb[], $5::timestamptz[])
+            AS t(kind, item_id, meta_json, unlocked_at)
+        ON CONFLICT (account_id, kind, item_id) DO UPDATE SET
+            meta_json = EXCLUDED.meta_json,
+            unlocked_at = COALESCE(trainer_achievements.unlocked_at, EXCLUDED.unlocked_at),
+            updated_at = NOW()
+        WHERE trainer_achievements.meta_json IS DISTINCT FROM EXCLUDED.meta_json
+           OR (trainer_achievements.unlocked_at IS NULL AND EXCLUDED.unlocked_at IS NOT NULL)
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&kinds)
+    .bind(&item_ids)
+    .bind(&metas)
+    .bind(&unlocked_ats)
+    .execute(&mut *tx)
+    .await?;
+    let changed = res.rows_affected() as i64;
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM trainer_achievements WHERE account_id = $1",
@@ -357,7 +601,7 @@ pub async fn ingestAchievements(
         status: "ok",
         skipped: false,
         reason: None,
-        inserted: req.items.len() as i64,
+        inserted: changed,
         updated: 0,
         deleted: 0,
         total,
@@ -384,10 +628,35 @@ pub async fn ingestGachaPulls(
             "Gacha pull batch exceeds maximum of {MAX_GACHA_PULLS_BATCH} items"
         )));
     }
+    let mut seen_uids = HashSet::with_capacity(req.pulls.len());
+    let mut pull_uids = Vec::with_capacity(req.pulls.len());
+    let mut banner_ids = Vec::with_capacity(req.pulls.len());
+    let mut gacha_types = Vec::with_capacity(req.pulls.len());
+    let mut rarities = Vec::with_capacity(req.pulls.len());
+    let mut item_ids = Vec::with_capacity(req.pulls.len());
+    let mut is_pickups = Vec::with_capacity(req.pulls.len());
+    let mut is_frees = Vec::with_capacity(req.pulls.len());
+    let mut pity_counts = Vec::with_capacity(req.pulls.len());
+    let mut pulled_ats = Vec::with_capacity(req.pulls.len());
+    let now = Utc::now();
+
     for pull in &req.pulls {
-        if pull.pull_uid.trim().is_empty() || pull.pull_uid.len() > 128 {
+        let uid = pull.pull_uid.trim();
+        if uid.is_empty() || uid.len() > 128 {
             return Err(AppError::BadRequest("Invalid pull_uid".into()));
         }
+        if !seen_uids.insert(uid.to_string()) {
+            continue;
+        }
+        pull_uids.push(uid.to_string());
+        banner_ids.push(pull.banner_id);
+        gacha_types.push(pull.gacha_type.clone());
+        rarities.push(pull.rarity);
+        item_ids.push(pull.item_id);
+        is_pickups.push(pull.is_pickup);
+        is_frees.push(pull.is_free);
+        pity_counts.push(pull.pity_count);
+        pulled_ats.push(pull.pulled_at.unwrap_or(now));
     }
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
@@ -398,32 +667,37 @@ pub async fn ingestGachaPulls(
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
-    let mut inserted = 0i64;
-    for pull in &req.pulls {
-        let pulled_at = pull.pulled_at.unwrap_or_else(Utc::now);
-        let res = sqlx::query(
-            r#"
-            INSERT INTO trainer_gacha_pulls (
-                account_id, pull_uid, banner_id, gacha_type, rarity, item_id,
-                is_pickup, is_free, pity_count, pulled_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            ON CONFLICT (account_id, pull_uid) DO NOTHING
-            "#,
+    let res = sqlx::query(
+        r#"
+        INSERT INTO trainer_gacha_pulls (
+            account_id, pull_uid, banner_id, gacha_type, rarity, item_id,
+            is_pickup, is_free, pity_count, pulled_at
         )
-        .bind(&account_id)
-        .bind(pull.pull_uid.trim())
-        .bind(pull.banner_id)
-        .bind(&pull.gacha_type)
-        .bind(pull.rarity)
-        .bind(pull.item_id)
-        .bind(pull.is_pickup)
-        .bind(pull.is_free)
-        .bind(pull.pity_count)
-        .bind(pulled_at)
-        .execute(&mut *tx)
-        .await?;
-        inserted += res.rows_affected() as i64;
-    }
+        SELECT $1, pull_uid, banner_id, gacha_type, rarity, item_id,
+               is_pickup, is_free, pity_count, pulled_at
+        FROM UNNEST(
+            $2::text[], $3::int4[], $4::text[], $5::int2[], $6::int4[],
+            $7::bool[], $8::bool[], $9::int4[], $10::timestamptz[]
+        ) AS t(
+            pull_uid, banner_id, gacha_type, rarity, item_id,
+            is_pickup, is_free, pity_count, pulled_at
+        )
+        ON CONFLICT (account_id, pull_uid) DO NOTHING
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&pull_uids)
+    .bind(&banner_ids)
+    .bind(&gacha_types)
+    .bind(&rarities)
+    .bind(&item_ids)
+    .bind(&is_pickups)
+    .bind(&is_frees)
+    .bind(&pity_counts)
+    .bind(&pulled_ats)
+    .execute(&mut *tx)
+    .await?;
+    let inserted = res.rows_affected() as i64;
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM trainer_gacha_pulls WHERE account_id = $1",
@@ -799,6 +1073,14 @@ pub async fn ingestTrainingRunTurns(
         .summary_metrics
         .unwrap_or_else(|| serde_json::json!({}));
 
+    validateJsonbSize("final_stats", &final_stats, MAX_RUN_FINAL_STATS_BYTES)?;
+    validateJsonbSize("deck", &deck, MAX_RUN_DECK_BYTES)?;
+    validateJsonbSize(
+        "summary_metrics",
+        &summary_metrics,
+        MAX_RUN_SUMMARY_METRICS_BYTES,
+    )?;
+
     let db_result: Result<()> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
@@ -903,6 +1185,15 @@ pub async fn ingestTrainingRun(
 ) -> Result<CompanionIngestResponse> {
     let region = normalizeRegion(&req.region)?;
     let status = normalizeRunStatus(req.status.as_deref())?;
+    validateJsonbSize("final_stats", &req.final_stats, MAX_RUN_FINAL_STATS_BYTES)?;
+    validateJsonbSize("deck", &req.deck, MAX_RUN_DECK_BYTES)?;
+    validateJsonbSize("parents", &req.parents, MAX_RUN_PARENTS_BYTES)?;
+    validateJsonbSize("sparks", &req.sparks, MAX_RUN_SPARKS_BYTES)?;
+    validateJsonbSize(
+        "summary_metrics",
+        &req.summary_metrics,
+        MAX_RUN_SUMMARY_METRICS_BYTES,
+    )?;
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::TrainingRuns).await? {
         return Ok(skippedResponse("training_runs"));
@@ -1253,6 +1544,7 @@ pub async fn ingestRaceReplay(
             "replay_payload must not be null".into(),
         ));
     }
+    validateJsonbSize("summary", &req.summary, MAX_REPLAY_SUMMARY_BYTES)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::Replays).await? {
@@ -1484,6 +1776,35 @@ pub async fn ingestLohResult(
     req: LohResultIngestRequest,
 ) -> Result<CompanionIngestResponse> {
     let region = normalizeRegion(&req.region)?;
+    if req.chara_stats.len() > MAX_LOH_CHARA_STATS_BATCH {
+        return Err(AppError::BadRequest(format!(
+            "LoH chara_stats batch exceeds maximum of {MAX_LOH_CHARA_STATS_BATCH} entries"
+        )));
+    }
+    if req.past_results.len() > MAX_LOH_PAST_RESULTS_BATCH {
+        return Err(AppError::BadRequest(format!(
+            "LoH past_results batch exceeds maximum of {MAX_LOH_PAST_RESULTS_BATCH} entries"
+        )));
+    }
+    validateJsonbSize("own_team_info", &req.own_team_info, MAX_LOH_TEAM_BYTES)?;
+    validateJsonbSize("final_info", &req.final_info, MAX_LOH_FINAL_INFO_BYTES)?;
+
+    let mut prepared_charas = Vec::with_capacity(req.chara_stats.len());
+    for chara in &req.chara_stats {
+        let compact_chara = compactTrainedCharaSummary(&chara.trained_chara_json);
+        validateJsonbSize(
+            "race_history_array",
+            &chara.race_history_array,
+            MAX_LOH_RACE_HISTORY_BYTES,
+        )?;
+        validateJsonbSize(
+            "trained_chara_json",
+            &compact_chara,
+            MAX_LOH_TRAINED_CHARA_BYTES,
+        )?;
+        prepared_charas.push((chara, compact_chara));
+    }
+
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::LohResults).await? {
         return Ok(skippedResponse("loh_results"));
@@ -1492,7 +1813,7 @@ pub async fn ingestLohResult(
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
-    sqlx::query(
+    let main_res = sqlx::query(
         r#"
         INSERT INTO trainer_loh_results (
             account_id, heroes_id, region, stage, stage_step, league_rank,
@@ -1521,6 +1842,20 @@ pub async fn ingestLohResult(
             own_team_json = EXCLUDED.own_team_json,
             final_info_json = EXCLUDED.final_info_json,
             updated_at = NOW()
+        WHERE trainer_loh_results.region IS DISTINCT FROM EXCLUDED.region
+           OR trainer_loh_results.stage IS DISTINCT FROM COALESCE(EXCLUDED.stage, trainer_loh_results.stage)
+           OR trainer_loh_results.stage_step IS DISTINCT FROM COALESCE(EXCLUDED.stage_step, trainer_loh_results.stage_step)
+           OR trainer_loh_results.league_rank IS DISTINCT FROM COALESCE(EXCLUDED.league_rank, trainer_loh_results.league_rank)
+           OR EXCLUDED.league_score > trainer_loh_results.league_score
+           OR trainer_loh_results.ranking IS DISTINCT FROM COALESCE(EXCLUDED.ranking, trainer_loh_results.ranking)
+           OR trainer_loh_results.perfect_league_score IS DISTINCT FROM COALESCE(EXCLUDED.perfect_league_score, trainer_loh_results.perfect_league_score)
+           OR (EXCLUDED.is_finalist AND NOT trainer_loh_results.is_finalist)
+           OR trainer_loh_results.hero_gauge IS DISTINCT FROM COALESCE(EXCLUDED.hero_gauge, trainer_loh_results.hero_gauge)
+           OR trainer_loh_results.hero_skill_id IS DISTINCT FROM COALESCE(EXCLUDED.hero_skill_id, trainer_loh_results.hero_skill_id)
+           OR trainer_loh_results.honor_chara_id IS DISTINCT FROM COALESCE(EXCLUDED.honor_chara_id, trainer_loh_results.honor_chara_id)
+           OR trainer_loh_results.team_name IS DISTINCT FROM COALESCE(EXCLUDED.team_name, trainer_loh_results.team_name)
+           OR trainer_loh_results.own_team_json IS DISTINCT FROM EXCLUDED.own_team_json
+           OR trainer_loh_results.final_info_json IS DISTINCT FROM EXCLUDED.final_info_json
         "#,
     )
     .bind(&account_id)
@@ -1542,9 +1877,9 @@ pub async fn ingestLohResult(
     .execute(&mut *tx)
     .await?;
 
-    let mut written = 1i64;
+    let mut written = main_res.rows_affected() as i64;
     for past in &req.past_results {
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             INSERT INTO trainer_loh_results (
                 account_id, heroes_id, region, league_rank, league_score, is_finalist, updated_at
@@ -1554,6 +1889,9 @@ pub async fn ingestLohResult(
                 league_score = GREATEST(trainer_loh_results.league_score, EXCLUDED.league_score),
                 is_finalist = trainer_loh_results.is_finalist OR EXCLUDED.is_finalist,
                 updated_at = NOW()
+            WHERE trainer_loh_results.league_rank IS DISTINCT FROM COALESCE(EXCLUDED.league_rank, trainer_loh_results.league_rank)
+               OR EXCLUDED.league_score > trainer_loh_results.league_score
+               OR (EXCLUDED.is_finalist AND NOT trainer_loh_results.is_finalist)
             "#,
         )
         .bind(&account_id)
@@ -1564,11 +1902,11 @@ pub async fn ingestLohResult(
         .bind(past.is_finalist)
         .execute(&mut *tx)
         .await?;
-        written += 1;
+        written += res.rows_affected() as i64;
     }
 
-    for chara in &req.chara_stats {
-        sqlx::query(
+    for (chara, compact_chara) in &prepared_charas {
+        let res = sqlx::query(
             r#"
             INSERT INTO trainer_loh_chara_stats (
                 account_id, heroes_id, trained_chara_id, card_id, running_style,
@@ -1585,6 +1923,14 @@ pub async fn ingestLohResult(
                 race_history_json = EXCLUDED.race_history_json,
                 trained_chara_json = EXCLUDED.trained_chara_json,
                 updated_at = NOW()
+            WHERE trainer_loh_chara_stats.card_id IS DISTINCT FROM COALESCE(EXCLUDED.card_id, trainer_loh_chara_stats.card_id)
+               OR trainer_loh_chara_stats.running_style IS DISTINCT FROM COALESCE(EXCLUDED.running_style, trainer_loh_chara_stats.running_style)
+               OR trainer_loh_chara_stats.rank_count_1 IS DISTINCT FROM EXCLUDED.rank_count_1
+               OR trainer_loh_chara_stats.rank_count_2 IS DISTINCT FROM EXCLUDED.rank_count_2
+               OR trainer_loh_chara_stats.rank_count_3 IS DISTINCT FROM EXCLUDED.rank_count_3
+               OR trainer_loh_chara_stats.rank_count_unplaced IS DISTINCT FROM EXCLUDED.rank_count_unplaced
+               OR trainer_loh_chara_stats.race_history_json IS DISTINCT FROM EXCLUDED.race_history_json
+               OR trainer_loh_chara_stats.trained_chara_json IS DISTINCT FROM EXCLUDED.trained_chara_json
             "#,
         )
         .bind(&account_id)
@@ -1597,10 +1943,10 @@ pub async fn ingestLohResult(
         .bind(chara.rank_count_3)
         .bind(chara.rank_count_unplaced)
         .bind(&chara.race_history_array)
-        .bind(&chara.trained_chara_json)
+        .bind(compact_chara)
         .execute(&mut *tx)
         .await?;
-        written += 1;
+        written += res.rows_affected() as i64;
     }
 
     tx.commit().await?;
@@ -1630,6 +1976,32 @@ pub async fn ingestLohRankings(
         return Err(AppError::BadRequest(
             "LoH rankings upload must contain borders or ranking_entries".into(),
         ));
+    }
+    if req.borders.len() > MAX_LOH_BORDERS_BATCH {
+        return Err(AppError::BadRequest(format!(
+            "LoH borders batch exceeds maximum of {MAX_LOH_BORDERS_BATCH} items"
+        )));
+    }
+    if req.ranking_entries.len() > MAX_LOH_RANKING_ENTRIES_BATCH {
+        return Err(AppError::BadRequest(format!(
+            "LoH ranking_entries batch exceeds maximum of {MAX_LOH_RANKING_ENTRIES_BATCH} items"
+        )));
+    }
+    let mut prepared_entries = Vec::with_capacity(req.ranking_entries.len());
+    for entry in &req.ranking_entries {
+        let compact_inspected = compactInspectedCharas(&entry.inspected_charas_json);
+        validateJsonbSize(
+            "team_member_array",
+            &entry.team_member_array,
+            MAX_LOH_TEAM_MEMBERS_BYTES,
+        )?;
+        validateJsonbSize("honor_data", &entry.honor_data, MAX_LOH_HONOR_DATA_BYTES)?;
+        validateJsonbSize(
+            "inspected_charas_json",
+            &compact_inspected,
+            MAX_LOH_INSPECTED_CHARAS_BYTES,
+        )?;
+        prepared_entries.push((entry, compact_inspected));
     }
     let region = normalizeRegion(&req.region)?;
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
@@ -1667,8 +2039,8 @@ pub async fn ingestLohRankings(
         inserted += 1;
     }
 
-    for entry in &req.ranking_entries {
-        sqlx::query(
+    for (entry, compact_inspected) in &prepared_entries {
+        let res = sqlx::query(
             r#"
             INSERT INTO loh_ranking_entries (
                 region, heroes_id, viewer_id, snapshot_id, rank, league_score,
@@ -1689,6 +2061,15 @@ pub async fn ingestLohRankings(
                     ELSE loh_ranking_entries.inspected_charas_json
                 END,
                 observed_at = GREATEST(loh_ranking_entries.observed_at, EXCLUDED.observed_at)
+            WHERE loh_ranking_entries.rank IS DISTINCT FROM EXCLUDED.rank
+               OR EXCLUDED.league_score > loh_ranking_entries.league_score
+               OR loh_ranking_entries.team_name IS DISTINCT FROM COALESCE(EXCLUDED.team_name, loh_ranking_entries.team_name)
+               OR loh_ranking_entries.team_member_array IS DISTINCT FROM EXCLUDED.team_member_array
+               OR loh_ranking_entries.honor_data IS DISTINCT FROM EXCLUDED.honor_data
+               OR (
+                    jsonb_array_length(EXCLUDED.inspected_charas_json) > 0
+                    AND loh_ranking_entries.inspected_charas_json IS DISTINCT FROM EXCLUDED.inspected_charas_json
+                  )
             "#,
         )
         .bind(&region)
@@ -1702,11 +2083,11 @@ pub async fn ingestLohRankings(
         .bind(entry.leader_chara_dress_id)
         .bind(&entry.team_member_array)
         .bind(&entry.honor_data)
-        .bind(&entry.inspected_charas_json)
+        .bind(compact_inspected)
         .bind(observed_at)
         .execute(&mut *tx)
         .await?;
-        inserted += 1;
+        inserted += res.rows_affected() as i64;
     }
 
     tx.commit().await?;
@@ -1840,6 +2221,14 @@ pub async fn ingestCmCharaStats(
             "CM character stats list must not be empty".into(),
         ));
     }
+    if req.stats.len() > MAX_CM_CHARA_STATS_BATCH {
+        return Err(AppError::BadRequest(format!(
+            "CM character stats batch exceeds maximum of {MAX_CM_CHARA_STATS_BATCH} entries"
+        )));
+    }
+    for stat in &req.stats {
+        validateJsonbSize("history_json", &stat.history_json, MAX_CM_HISTORY_BYTES)?;
+    }
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::CmResults).await? {
@@ -1849,8 +2238,9 @@ pub async fn ingestCmCharaStats(
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
+    let mut changed = 0i64;
     for stat in &req.stats {
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             INSERT INTO trainer_cm_chara_stats (
                 account_id, cm_id, trained_chara_id, card_id,
@@ -1864,6 +2254,12 @@ pub async fn ingestCmCharaStats(
                 third_count = EXCLUDED.third_count,
                 history_json = EXCLUDED.history_json,
                 updated_at = NOW()
+            WHERE trainer_cm_chara_stats.card_id IS DISTINCT FROM COALESCE(EXCLUDED.card_id, trainer_cm_chara_stats.card_id)
+               OR trainer_cm_chara_stats.race_count IS DISTINCT FROM EXCLUDED.race_count
+               OR trainer_cm_chara_stats.win_count IS DISTINCT FROM EXCLUDED.win_count
+               OR trainer_cm_chara_stats.second_count IS DISTINCT FROM EXCLUDED.second_count
+               OR trainer_cm_chara_stats.third_count IS DISTINCT FROM EXCLUDED.third_count
+               OR trainer_cm_chara_stats.history_json IS DISTINCT FROM EXCLUDED.history_json
             "#,
         )
         .bind(&account_id)
@@ -1877,19 +2273,19 @@ pub async fn ingestCmCharaStats(
         .bind(&stat.history_json)
         .execute(&mut *tx)
         .await?;
+        changed += res.rows_affected() as i64;
     }
 
     tx.commit().await?;
-    let count = req.stats.len() as i64;
 
     Ok(CompanionIngestResponse {
         status: "ok",
         skipped: false,
         reason: None,
-        inserted: count,
+        inserted: changed,
         updated: 0,
         deleted: 0,
-        total: count,
+        total: req.stats.len() as i64,
         id: None,
         r2_key: None,
         r2_prefix: None,
@@ -1921,6 +2317,22 @@ pub async fn ingestEventRecord(
     }
 
     let region = normalizeRegion(&req.region)?;
+    if req.ranking_snapshots.len() > MAX_EVENT_RANKING_SNAPSHOTS_BATCH {
+        return Err(AppError::BadRequest(format!(
+            "ranking_snapshots batch exceeds maximum of {MAX_EVENT_RANKING_SNAPSHOTS_BATCH} items"
+        )));
+    }
+    validateJsonbSize("details_json", &req.details_json, MAX_EVENT_DETAILS_BYTES)?;
+    for snap in &req.ranking_snapshots {
+        if snap.board_key.trim().is_empty() || snap.board_key.trim().len() > 64 {
+            return Err(AppError::BadRequest("Invalid board_key".into()));
+        }
+        validateJsonbSize(
+            "payload_json",
+            &snap.payload_json,
+            MAX_EVENT_RANKING_PAYLOAD_BYTES,
+        )?;
+    }
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::Events).await? {
         return Ok(skippedResponse("events"));
@@ -1931,7 +2343,7 @@ pub async fn ingestEventRecord(
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
-    sqlx::query(
+    let rec_res = sqlx::query(
         r#"
         INSERT INTO trainer_event_records (
             account_id, event_type, event_id, score, rank,
@@ -1944,6 +2356,11 @@ pub async fn ingestEventRecord(
             clear_count = COALESCE(EXCLUDED.clear_count, trainer_event_records.clear_count),
             details_json = EXCLUDED.details_json,
             updated_at = NOW()
+        WHERE trainer_event_records.score IS DISTINCT FROM COALESCE(EXCLUDED.score, trainer_event_records.score)
+           OR trainer_event_records.rank IS DISTINCT FROM COALESCE(EXCLUDED.rank, trainer_event_records.rank)
+           OR trainer_event_records.win_count IS DISTINCT FROM COALESCE(EXCLUDED.win_count, trainer_event_records.win_count)
+           OR trainer_event_records.clear_count IS DISTINCT FROM COALESCE(EXCLUDED.clear_count, trainer_event_records.clear_count)
+           OR trainer_event_records.details_json IS DISTINCT FROM EXCLUDED.details_json
         "#,
     )
     .bind(&account_id)
@@ -1957,10 +2374,11 @@ pub async fn ingestEventRecord(
     .execute(&mut *tx)
     .await?;
 
+    let mut changed = rec_res.rows_affected() as i64;
     let mut total = 1i64;
     if allow_anon {
         for snap in &req.ranking_snapshots {
-            sqlx::query(
+            let snap_res = sqlx::query(
                 r#"
                 INSERT INTO event_ranking_snapshots (
                     region, event_type, event_id, board_key, viewer_id,
@@ -1971,6 +2389,9 @@ pub async fn ingestEventRecord(
                     score = EXCLUDED.score,
                     payload_json = EXCLUDED.payload_json,
                     observed_at = NOW()
+                WHERE event_ranking_snapshots.rank IS DISTINCT FROM EXCLUDED.rank
+                   OR event_ranking_snapshots.score IS DISTINCT FROM EXCLUDED.score
+                   OR event_ranking_snapshots.payload_json IS DISTINCT FROM EXCLUDED.payload_json
                 "#,
             )
             .bind(&region)
@@ -1983,6 +2404,7 @@ pub async fn ingestEventRecord(
             .bind(&snap.payload_json)
             .execute(&mut *tx)
             .await?;
+            changed += snap_res.rows_affected() as i64;
             total += 1;
         }
     }
@@ -1993,7 +2415,7 @@ pub async fn ingestEventRecord(
         status: "ok",
         skipped: false,
         reason: None,
-        inserted: total,
+        inserted: changed,
         updated: 0,
         deleted: 0,
         total,
@@ -2108,5 +2530,79 @@ mod tests {
             Some(10_000)
         );
         assert_eq!(estimateTtClassPlayers("global", 7, 100, 100, 100, None), None);
+    }
+
+    #[test]
+    fn compactsAchievementMetaAndDeduplicatesTrophyCharas() {
+        let title = compactAchievementMeta(
+            "title",
+            &serde_json::json!({
+                "title_id": 1001,
+                "step": 2,
+                "unlocked_at": "2026-12-01T00:00:00Z",
+                "extra_noise": "ignored"
+            }),
+        );
+        assert_eq!(title, serde_json::json!({ "step": 2 }));
+
+        let title_zero = compactAchievementMeta("title", &serde_json::json!({ "step": 0 }));
+        assert_eq!(title_zero, serde_json::json!({}));
+
+        let trophy = compactAchievementMeta(
+            "trophy",
+            &serde_json::json!({
+                "trophy_id": 5001,
+                "chara_ids": [1006, 1001, 1006, -5, 1002],
+                "banner": "bloated"
+            }),
+        );
+        assert_eq!(trophy, serde_json::json!({ "chara_ids": [1001, 1002, 1006] }));
+    }
+
+    #[test]
+    fn compactsTrainedCharaAndStripsBloatedArrays() {
+        let bloated = serde_json::json!({
+            "trained_chara_id": 999,
+            "card_id": 100601,
+            "rank_score": 25400,
+            "speed": 1500,
+            "stamina": 1100,
+            "power": 1300,
+            "guts": 900,
+            "wiz": 1200,
+            "skill_array": [
+                { "skill_id": 200331, "level": 1, "extra_blob": "huge" }
+            ],
+            "succession_chara_array": [1, 2, 3, 4, 5, 6],
+            "win_saddle_id_array": [10, 20, 30],
+            "support_card_list": [{ "support_card_id": 30028 }],
+            "factor_info_array": [{ "factor_id": 101 }]
+        });
+
+        let compact = compactTrainedCharaSummary(&bloated);
+        assert_eq!(compact.get("card_id").and_then(|v| v.as_i64()), Some(100601));
+        assert_eq!(
+            compact.get("skill_array"),
+            Some(&serde_json::json!([{ "skill_id": 200331, "level": 1 }]))
+        );
+        assert!(compact.get("succession_chara_array").is_none());
+        assert!(compact.get("win_saddle_id_array").is_none());
+        assert!(compact.get("support_card_list").is_none());
+        assert!(compact.get("factor_info_array").is_none());
+    }
+
+    #[test]
+    fn enforcesJsonbByteAndDepthCaps() {
+        let ok = serde_json::json!({ "a": 1, "b": [1, 2, 3] });
+        assert!(validateJsonbSize("details_json", &ok, 64).is_ok());
+
+        let too_big = serde_json::json!({ "blob": "x".repeat(256) });
+        assert!(validateJsonbSize("details_json", &too_big, 128).is_err());
+
+        let mut deep = serde_json::json!(1);
+        for _ in 0..=MAX_JSONB_DEPTH {
+            deep = serde_json::json!({ "n": deep });
+        }
+        assert!(validateJsonbSize("details_json", &deep, 4096).is_err());
     }
 }

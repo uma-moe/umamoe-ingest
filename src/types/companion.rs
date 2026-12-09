@@ -7,8 +7,34 @@ use uuid::Uuid;
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
 pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
 pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
+pub(crate) const MAX_CM_CHARA_STATS_BATCH: usize = 200;
+pub(crate) const MAX_LOH_CHARA_STATS_BATCH: usize = 200;
+pub(crate) const MAX_LOH_PAST_RESULTS_BATCH: usize = 100;
+pub(crate) const MAX_LOH_BORDERS_BATCH: usize = 200;
+pub(crate) const MAX_LOH_RANKING_ENTRIES_BATCH: usize = 200;
+pub(crate) const MAX_EVENT_RANKING_SNAPSHOTS_BATCH: usize = 200;
 pub(crate) const MAX_BATCH_ITEMS: usize = 100;
 pub(crate) const DEFAULT_SIGNING_MAX_SKEW_SECS: i64 = 300;
+
+pub(crate) const MAX_JSONB_DEPTH: usize = 8;
+pub(crate) const MAX_ACHIEVEMENT_META_BYTES: usize = 2_048;
+pub(crate) const MAX_CM_TEAM_BYTES: usize = 4_096;
+pub(crate) const MAX_CM_HISTORY_BYTES: usize = 16_384;
+pub(crate) const MAX_LOH_TEAM_BYTES: usize = 8_192;
+pub(crate) const MAX_LOH_FINAL_INFO_BYTES: usize = 4_096;
+pub(crate) const MAX_LOH_RACE_HISTORY_BYTES: usize = 16_384;
+pub(crate) const MAX_LOH_TRAINED_CHARA_BYTES: usize = 4_096;
+pub(crate) const MAX_LOH_TEAM_MEMBERS_BYTES: usize = 4_096;
+pub(crate) const MAX_LOH_HONOR_DATA_BYTES: usize = 2_048;
+pub(crate) const MAX_LOH_INSPECTED_CHARAS_BYTES: usize = 16_384;
+pub(crate) const MAX_EVENT_DETAILS_BYTES: usize = 16_384;
+pub(crate) const MAX_EVENT_RANKING_PAYLOAD_BYTES: usize = 4_096;
+pub(crate) const MAX_RUN_FINAL_STATS_BYTES: usize = 2_048;
+pub(crate) const MAX_RUN_DECK_BYTES: usize = 4_096;
+pub(crate) const MAX_RUN_PARENTS_BYTES: usize = 8_192;
+pub(crate) const MAX_RUN_SPARKS_BYTES: usize = 8_192;
+pub(crate) const MAX_RUN_SUMMARY_METRICS_BYTES: usize = 16_384;
+pub(crate) const MAX_REPLAY_SUMMARY_BYTES: usize = 8_192;
 
 pub(crate) const FORBIDDEN_AUTH_KEYS: &[&str] = &[
     "auth_key",
