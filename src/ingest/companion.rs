@@ -9,6 +9,7 @@ use crate::r2::{gzipBytes, R2Client};
 use crate::types::companion::{
     AchievementsIngestRequest, CharactersIngestRequest, CmCharaStatsIngestRequest,
     CmResultIngestRequest, CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest,
+    InventorySource,
     GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest, LohResultIngestRequest,
     ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
     SyncCategory, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
@@ -132,12 +133,13 @@ pub async fn ingestProfile(
     })
 }
 
-pub(crate) fn validate_source(source: &str) -> Result<()> {
-    match source {
-        "memory" | "login" => Ok(()),
-        other => Err(AppError::BadRequest(format!(
-            "Unknown inventory source {other}"
-        ))),
+impl InventorySource {
+    /// The value written to the `source` column.
+    fn asStr(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Login => "login",
+        }
     }
 }
 
@@ -152,8 +154,7 @@ fn refuseLargeShrink(kind: &str, stored: i64, deleted: i64) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_roster_request(req: &SupportRosterIngestRequest) -> Result<()> {
-    validate_source(&req.source)?;
+pub(crate) fn validateRosterRequest(req: &SupportRosterIngestRequest) -> Result<()> {
     if req.cards.is_empty() {
         return Err(AppError::BadRequest(
             "Support roster card list must not be empty".into(),
@@ -182,7 +183,7 @@ pub async fn ingestSupportRoster(
     requested_account: Option<&str>,
     req: SupportRosterIngestRequest,
 ) -> Result<CompanionIngestResponse> {
-    validate_roster_request(&req)?;
+    validateRosterRequest(&req)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::SupportRoster).await? {
@@ -234,7 +235,7 @@ pub async fn ingestSupportRoster(
         .bind(card.limit_break)
         .bind(card.level)
         .bind(card.experience)
-        .bind(&req.source)
+        .bind(req.source.asStr())
         .execute(&mut *tx)
         .await?;
     }
@@ -263,8 +264,7 @@ pub async fn ingestSupportRoster(
     })
 }
 
-pub(crate) fn validate_characters_request(req: &CharactersIngestRequest) -> Result<()> {
-    validate_source(&req.source)?;
+pub(crate) fn validateCharactersRequest(req: &CharactersIngestRequest) -> Result<()> {
     if req.characters.is_empty() {
         return Err(AppError::BadRequest(
             "Character list must not be empty".into(),
@@ -305,7 +305,7 @@ pub async fn ingestCharacters(
     requested_account: Option<&str>,
     req: CharactersIngestRequest,
 ) -> Result<CompanionIngestResponse> {
-    validate_characters_request(&req)?;
+    validateCharactersRequest(&req)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::Trainees).await? {
@@ -353,7 +353,7 @@ pub async fn ingestCharacters(
         .bind(&account_id)
         .bind(character.card_id)
         .bind(character.talent_level)
-        .bind(&req.source)
+        .bind(req.source.asStr())
         .execute(&mut *tx)
         .await?;
     }
@@ -2273,10 +2273,10 @@ mod tests {
         );
     }
 
-    fn roster_request(replace_all: bool, ids: &[i32]) -> SupportRosterIngestRequest {
+    fn rosterRequest(replace_all: bool, ids: &[i32]) -> SupportRosterIngestRequest {
         SupportRosterIngestRequest {
             replace_all,
-            source: "memory".to_string(),
+            source: InventorySource::Memory,
             cards: ids
                 .iter()
                 .map(|id| SupportRosterItemInput {
@@ -2289,10 +2289,10 @@ mod tests {
         }
     }
 
-    fn characters_request(replace_all: bool, ids: &[i32]) -> CharactersIngestRequest {
+    fn charactersRequest(replace_all: bool, ids: &[i32]) -> CharactersIngestRequest {
         CharactersIngestRequest {
             replace_all,
-            source: "memory".to_string(),
+            source: InventorySource::Memory,
             characters: ids
                 .iter()
                 .map(|id| CharacterItemInput {
@@ -2304,67 +2304,68 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_roster_is_refused_even_when_it_asks_to_replace() {
-        assert!(validate_roster_request(&roster_request(true, &[])).is_err());
-        assert!(validate_roster_request(&roster_request(false, &[])).is_err());
-        assert!(validate_roster_request(&roster_request(true, &[30061])).is_ok());
+    fn anEmptyRosterIsRefusedEvenWhenItAsksToReplace() {
+        assert!(validateRosterRequest(&rosterRequest(true, &[])).is_err());
+        assert!(validateRosterRequest(&rosterRequest(false, &[])).is_err());
+        assert!(validateRosterRequest(&rosterRequest(true, &[30061])).is_ok());
     }
 
     #[test]
-    fn an_empty_character_list_is_refused_even_when_it_asks_to_replace() {
-        assert!(validate_characters_request(&characters_request(true, &[])).is_err());
-        assert!(validate_characters_request(&characters_request(false, &[])).is_err());
-        assert!(validate_characters_request(&characters_request(true, &[100101])).is_ok());
+    fn anEmptyCharacterListIsRefusedEvenWhenItAsksToReplace() {
+        assert!(validateCharactersRequest(&charactersRequest(true, &[])).is_err());
+        assert!(validateCharactersRequest(&charactersRequest(false, &[])).is_err());
+        assert!(validateCharactersRequest(&charactersRequest(true, &[100101])).is_ok());
     }
 
     #[test]
-    fn an_unknown_inventory_source_is_refused() {
-        let mut roster = roster_request(true, &[30061]);
-        roster.source = "guessed".to_string();
-        assert!(validate_roster_request(&roster).is_err());
+    fn anUnknownInventorySourceDoesNotParse() {
+        let parse = |json: &str| serde_json::from_str::<SupportRosterIngestRequest>(json);
 
-        let mut characters = characters_request(true, &[100101]);
-        characters.source = "".to_string();
-        assert!(validate_characters_request(&characters).is_err());
-
-        let mut login = roster_request(true, &[30061]);
-        login.source = "login".to_string();
-        assert!(validate_roster_request(&login).is_ok());
+        assert!(parse(r#"{"source": "guessed", "cards": []}"#).is_err());
+        assert!(parse(r#"{"source": "", "cards": []}"#).is_err());
+        assert_eq!(
+            parse(r#"{"source": "memory", "cards": []}"#).unwrap().source,
+            InventorySource::Memory
+        );
+        assert_eq!(
+            parse(r#"{"cards": []}"#).unwrap().source,
+            InventorySource::Login
+        );
     }
 
     #[test]
-    fn duplicate_and_oversized_uploads_are_refused() {
-        assert!(validate_roster_request(&roster_request(true, &[30061, 30061])).is_err());
-        assert!(validate_characters_request(&characters_request(true, &[100101, 100101])).is_err());
-        assert!(validate_characters_request(&characters_request(true, &[0])).is_err());
+    fn duplicateAndOversizedUploadsAreRefused() {
+        assert!(validateRosterRequest(&rosterRequest(true, &[30061, 30061])).is_err());
+        assert!(validateCharactersRequest(&charactersRequest(true, &[100101, 100101])).is_err());
+        assert!(validateCharactersRequest(&charactersRequest(true, &[0])).is_err());
 
         let oversized: Vec<i32> = (0..=MAX_ROSTER_CARDS as i32).map(|index| 10_000 + index).collect();
-        assert!(validate_roster_request(&roster_request(true, &oversized)).is_err());
+        assert!(validateRosterRequest(&rosterRequest(true, &oversized)).is_err());
         let oversized: Vec<i32> = (0..=MAX_CHARACTERS as i32).map(|index| 100_000 + index).collect();
-        assert!(validate_characters_request(&characters_request(true, &oversized)).is_err());
+        assert!(validateCharactersRequest(&charactersRequest(true, &oversized)).is_err());
     }
 
     #[test]
-    fn an_out_of_range_talent_level_is_refused() {
+    fn anOutOfRangeTalentLevelIsRefused() {
         for level in [0, -1, MAX_TALENT_LEVEL + 1] {
-            let mut req = characters_request(true, &[100101]);
+            let mut req = charactersRequest(true, &[100101]);
             req.characters[0].talent_level = level;
-            assert!(validate_characters_request(&req).is_err());
+            assert!(validateCharactersRequest(&req).is_err());
         }
 
-        let mut req = characters_request(true, &[100101]);
+        let mut req = charactersRequest(true, &[100101]);
         req.characters[0].talent_level = MAX_TALENT_LEVEL;
-        assert!(validate_characters_request(&req).is_ok());
+        assert!(validateCharactersRequest(&req).is_ok());
     }
 
     #[test]
-    fn a_missing_talent_level_does_not_parse() {
+    fn aMissingTalentLevelDoesNotParse() {
         let parsed = serde_json::from_str::<CharacterItemInput>(r#"{"card_id": 100101}"#);
         assert!(parsed.is_err());
     }
 
     #[test]
-    fn a_replace_that_deletes_most_rows_is_refused() {
+    fn aReplaceThatDeletesMostRowsIsRefused() {
         assert!(refuseLargeShrink("trainees", 300, 299).is_err());
         assert!(refuseLargeShrink("trainees", 300, 151).is_err());
         assert!(refuseLargeShrink("trainees", 300, 150).is_ok());

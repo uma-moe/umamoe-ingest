@@ -135,20 +135,26 @@ fn defaultTrue() -> bool {
     true
 }
 
-fn defaultSource() -> String {
-    "login".to_string()
-}
-
 fn defaultLevel() -> i16 {
     1
+}
+
+/// Where the companion read an inventory upload from; stored in the row's `source` column.
+/// Older companions send no source, and those uploads come from the login response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InventorySource {
+    Memory,
+    #[default]
+    Login,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SupportRosterIngestRequest {
     #[serde(default)]
     pub replace_all: bool,
-    #[serde(default = "defaultSource")]
-    pub source: String,
+    #[serde(default)]
+    pub source: InventorySource,
     pub cards: Vec<SupportRosterItemInput>,
 }
 
@@ -156,8 +162,8 @@ pub struct SupportRosterIngestRequest {
 pub struct CharactersIngestRequest {
     #[serde(default)]
     pub replace_all: bool,
-    #[serde(default = "defaultSource")]
-    pub source: String,
+    #[serde(default)]
+    pub source: InventorySource,
     pub characters: Vec<CharacterItemInput>,
 }
 
