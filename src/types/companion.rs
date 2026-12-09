@@ -157,6 +157,9 @@ pub struct SupportRosterIngestRequest {
     pub replace_all: bool,
     #[serde(default)]
     pub source: InventorySource,
+    /// Server region; a Global and a JP account can share an account id.
+    #[serde(default = "defaultRegion")]
+    pub region: String,
     pub cards: Vec<SupportRosterItemInput>,
 }
 
@@ -168,6 +171,9 @@ pub struct TraineesIngestRequest {
     pub replace_all: bool,
     #[serde(default)]
     pub source: InventorySource,
+    /// Server region; a Global and a JP account can share an account id.
+    #[serde(default = "defaultRegion")]
+    pub region: String,
     pub trainees: Vec<TraineeItemInput>,
 }
 

@@ -176,6 +176,7 @@ pub async fn ingestSupportRoster(
     req: SupportRosterIngestRequest,
 ) -> Result<CompanionIngestResponse> {
     validateRosterRequest(&req)?;
+    let region = normalizeRegion(&req.region)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::SupportRoster).await? {
@@ -193,12 +194,12 @@ pub async fn ingestSupportRoster(
     sqlx::query(
         r#"
         INSERT INTO trainer_support_roster (
-            account_id, support_card_id, limit_break, level, experience, updated_at
+            account_id, region, support_card_id, limit_break, level, experience, updated_at
         )
-        SELECT $1, card.support_card_id, card.limit_break, card.level, card.experience, NOW()
+        SELECT $1, $6, card.support_card_id, card.limit_break, card.level, card.experience, NOW()
         FROM UNNEST($2::int4[], $3::int2[], $4::int2[], $5::int4[])
             AS card(support_card_id, limit_break, level, experience)
-        ON CONFLICT (account_id, support_card_id) DO UPDATE SET
+        ON CONFLICT (account_id, region, support_card_id) DO UPDATE SET
             limit_break = EXCLUDED.limit_break,
             level = EXCLUDED.level,
             experience = EXCLUDED.experience,
@@ -213,29 +214,32 @@ pub async fn ingestSupportRoster(
     .bind(&limit_breaks)
     .bind(&levels)
     .bind(&experiences)
+    .bind(&region)
     .execute(&mut *tx)
     .await?;
 
     if req.replace_all {
         sqlx::query(
             r#"
-            INSERT INTO trainer_inventory_sync (account_id, roster_source, roster_synced_at)
-            VALUES ($1, $2, NOW())
-            ON CONFLICT (account_id) DO UPDATE SET
+            INSERT INTO trainer_inventory_sync (account_id, region, roster_source, roster_synced_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (account_id, region) DO UPDATE SET
                 roster_source = EXCLUDED.roster_source,
                 roster_synced_at = EXCLUDED.roster_synced_at
             "#,
         )
         .bind(&account_id)
+        .bind(&region)
         .bind(req.source.asStr())
         .execute(&mut *tx)
         .await?;
     }
 
     let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM trainer_support_roster WHERE account_id = $1",
+        "SELECT COUNT(*)::bigint FROM trainer_support_roster WHERE account_id = $1 AND region = $2",
     )
     .bind(&account_id)
+    .bind(&region)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -301,6 +305,7 @@ pub async fn ingestTrainees(
     req: TraineesIngestRequest,
 ) -> Result<CompanionIngestResponse> {
     validateTraineesRequest(&req)?;
+    let region = normalizeRegion(&req.region)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::Trainees).await? {
@@ -315,10 +320,10 @@ pub async fn ingestTrainees(
 
     sqlx::query(
         r#"
-        INSERT INTO trainer_trainees (account_id, card_id, talent_level, updated_at)
-        SELECT $1, trainee.card_id, trainee.talent_level, NOW()
+        INSERT INTO trainer_trainees (account_id, region, card_id, talent_level, updated_at)
+        SELECT $1, $4, trainee.card_id, trainee.talent_level, NOW()
         FROM UNNEST($2::int4[], $3::int2[]) AS trainee(card_id, talent_level)
-        ON CONFLICT (account_id, card_id) DO UPDATE SET
+        ON CONFLICT (account_id, region, card_id) DO UPDATE SET
             talent_level = EXCLUDED.talent_level,
             updated_at = NOW()
         WHERE trainer_trainees.talent_level IS DISTINCT FROM EXCLUDED.talent_level
@@ -327,30 +332,35 @@ pub async fn ingestTrainees(
     .bind(&account_id)
     .bind(&card_ids)
     .bind(&talent_levels)
+    .bind(&region)
     .execute(&mut *tx)
     .await?;
 
     if req.replace_all {
         sqlx::query(
             r#"
-            INSERT INTO trainer_inventory_sync (account_id, trainees_source, trainees_synced_at)
-            VALUES ($1, $2, NOW())
-            ON CONFLICT (account_id) DO UPDATE SET
+            INSERT INTO trainer_inventory_sync (
+                account_id, region, trainees_source, trainees_synced_at
+            ) VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (account_id, region) DO UPDATE SET
                 trainees_source = EXCLUDED.trainees_source,
                 trainees_synced_at = EXCLUDED.trainees_synced_at
             "#,
         )
         .bind(&account_id)
+        .bind(&region)
         .bind(req.source.asStr())
         .execute(&mut *tx)
         .await?;
     }
 
-    let total: i64 =
-        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM trainer_trainees WHERE account_id = $1")
-            .bind(&account_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM trainer_trainees WHERE account_id = $1 AND region = $2",
+    )
+    .bind(&account_id)
+    .bind(&region)
+    .fetch_one(&mut *tx)
+    .await?;
 
     tx.commit().await?;
 
@@ -2265,6 +2275,7 @@ mod tests {
         SupportRosterIngestRequest {
             replace_all: true,
             source: InventorySource::Memory,
+            region: "global".to_string(),
             cards: ids
                 .iter()
                 .map(|id| SupportRosterItemInput {
@@ -2281,6 +2292,7 @@ mod tests {
         TraineesIngestRequest {
             replace_all: true,
             source: InventorySource::Memory,
+            region: "global".to_string(),
             trainees: ids
                 .iter()
                 .map(|id| TraineeItemInput {
