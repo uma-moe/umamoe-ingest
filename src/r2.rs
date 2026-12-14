@@ -10,8 +10,8 @@ use reqwest::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::types::r2::{DEFAULT_REPLAYS_BUCKET, DEFAULT_RUNS_BUCKET};
 pub use crate::types::r2::{R2Config, R2Error};
+use crate::types::r2::{DEFAULT_REPLAYS_BUCKET, DEFAULT_RUNS_BUCKET};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -28,15 +28,20 @@ impl R2Config {
             None => host,
         };
 
+        let runs_bucket =
+            nonEmptyEnv("R2_RUNS_BUCKET").unwrap_or_else(|| DEFAULT_RUNS_BUCKET.to_string());
+        let crashes_bucket =
+            nonEmptyEnv("R2_CRASHES_BUCKET").unwrap_or_else(|| runs_bucket.clone());
+
         Some(Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             host: host_with_port,
             access_key_id,
             secret_access_key,
-            runs_bucket: nonEmptyEnv("R2_RUNS_BUCKET")
-                .unwrap_or_else(|| DEFAULT_RUNS_BUCKET.to_string()),
+            runs_bucket,
             replays_bucket: nonEmptyEnv("R2_REPLAYS_BUCKET")
                 .unwrap_or_else(|| DEFAULT_REPLAYS_BUCKET.to_string()),
+            crashes_bucket,
         })
     }
 }
@@ -65,6 +70,10 @@ impl R2Client {
         &self.config.replays_bucket
     }
 
+    pub fn crashesBucket(&self) -> &str {
+        &self.config.crashes_bucket
+    }
+
     pub async fn putObject(
         &self,
         bucket: &str,
@@ -75,7 +84,8 @@ impl R2Client {
     ) -> Result<(), R2Error> {
         let canonical_uri = buildCanonicalUri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
-        let mut headers = self.signedHeaders(Method::PUT.as_str(), &canonical_uri, &body, Utc::now())?;
+        let mut headers =
+            self.signedHeaders(Method::PUT.as_str(), &canonical_uri, &body, Utc::now())?;
 
         headers.insert(
             CONTENT_TYPE,
@@ -110,7 +120,8 @@ impl R2Client {
     pub async fn deleteObject(&self, bucket: &str, key: &str) -> Result<(), R2Error> {
         let canonical_uri = buildCanonicalUri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
-        let headers = self.signedHeaders(Method::DELETE.as_str(), &canonical_uri, &[], Utc::now())?;
+        let headers =
+            self.signedHeaders(Method::DELETE.as_str(), &canonical_uri, &[], Utc::now())?;
 
         let resp = self.http.delete(&url).headers(headers).send().await?;
         let status = resp.status();
@@ -152,7 +163,8 @@ impl R2Client {
             sha256Hex(canonical_request.as_bytes())
         );
 
-        let signing_key = deriveSigningKey(&self.config.secret_access_key, &date_stamp, "auto", "s3");
+        let signing_key =
+            deriveSigningKey(&self.config.secret_access_key, &date_stamp, "auto", "s3");
         let signature = hex::encode(hmacSha256(&signing_key, string_to_sign.as_bytes()));
 
         let authorization = format!(
@@ -168,8 +180,7 @@ impl R2Client {
         );
         headers.insert(
             "x-amz-date",
-            HeaderValue::from_str(&amz_date)
-                .map_err(|e| R2Error::InvalidHeader(e.to_string()))?,
+            HeaderValue::from_str(&amz_date).map_err(|e| R2Error::InvalidHeader(e.to_string()))?,
         );
         headers.insert(
             "x-amz-content-sha256",
@@ -236,7 +247,8 @@ pub fn buildCanonicalUri(bucket: &str, key: &str) -> String {
 fn encodeSegment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
-        let is_unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
         if is_unreserved {
             out.push(byte as char);
         } else {
@@ -263,6 +275,7 @@ mod tests {
                 secret_access_key: "secret123".into(),
                 runs_bucket: "umamoe-runs".into(),
                 replays_bucket: "umamoe-replays".into(),
+                crashes_bucket: "umamoe-runs".into(),
             },
         };
         let ts = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();

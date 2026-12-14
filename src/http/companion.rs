@@ -1,25 +1,31 @@
+use std::time::Duration;
+
 use axum::{
     body::Bytes,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::ingest::{self, companion, AppError, Result, VeteranCharacter};
+use crate::r2::gzipBytes;
 use crate::types::companion::{
     AchievementsIngestRequest, BatchIngestItem, BatchIngestItemResult, BatchIngestRequest,
     BatchIngestResponse, CmCharaStatsIngestRequest, CmResultIngestRequest, CompanionIngestResponse,
-    EventRecordIngestRequest, GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest,
-    LohResultIngestRequest, ProfileIngestRequest, RaceReplayIngestRequest,
-    SupportRosterIngestRequest, TraineesIngestRequest, TrainingRunIngestRequest,
-    TrainingRunTurnsIngestRequest, TtCutoffIngestRequest, MAX_BATCH_ITEMS,
+    CrashReportIngestRequest, CrashReportIngestResponse, EventRecordIngestRequest,
+    GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest, LohResultIngestRequest,
+    ProfileIngestRequest, RaceReplayIngestRequest, SupportRosterIngestRequest,
+    TraineesIngestRequest, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest,
+    TtCutoffIngestRequest, MAX_BATCH_ITEMS, MAX_CRASH_LOG_TAIL_BYTES, MAX_CRASH_REPORT_BYTES,
+    MAX_CRASH_SUMMARY_BYTES, MAX_CRASH_TEXT_BYTES,
 };
 
 use super::{
     auth::AuthenticatedUser,
-    guards::{decodeRequestBody, integrityGuard, noAuthLeakGuard},
+    guards::{decodeRequestBody, decodeRequestBodyWithLimit, integrityGuard, noAuthLeakGuard},
     ingest::errorResponseParts,
     AppState,
 };
@@ -523,6 +529,246 @@ fn guardAndDeserialize<T: DeserializeOwned>(
     serde_json::from_value(value).map_err(|e| AppError::BadRequest(format!("Invalid JSON: {e}")))
 }
 
+/// Receives signed crash reports (daemon panics and in-game core faults) without requiring
+/// a user session token, stores gzipped JSON in R2 when configured, and optionally posts a
+/// concise Discord webhook alert.
+pub async fn crashReport(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<CrashReportIngestResponse>> {
+    integrityGuard(&state.signing, &headers, &body)?;
+    if body.len() > MAX_CRASH_REPORT_BYTES {
+        return Err(AppError::PayloadTooLarge(format!(
+            "Crash report exceeds {MAX_CRASH_REPORT_BYTES} byte limit"
+        )));
+    }
+    let decoded = decodeRequestBodyWithLimit(&headers, &body, MAX_CRASH_REPORT_BYTES)?;
+    let value = noAuthLeakGuard(&decoded)?;
+    let req: CrashReportIngestRequest = serde_json::from_value(value)
+        .map_err(|e| AppError::BadRequest(format!("Invalid JSON: {e}")))?;
+
+    validateCrashReport(&req)?;
+
+    let received_at = Utc::now();
+    tracing::warn!(
+        kind = %req.kind,
+        report_id = %req.report_id,
+        app_version = %req.app_version,
+        branch = %req.branch,
+        edition = ?req.edition,
+        summary = %req.summary,
+        "Received companion crash report"
+    );
+
+    let (stored, r2_key) = if let Some(r2) = state.r2.as_ref() {
+        let key = buildCrashReportR2Key(received_at, &req.kind, &req.report_id);
+        let stored_payload = serde_json::json!({
+            "received_at": received_at,
+            "report": &req,
+        });
+        let raw_json = serde_json::to_vec(&stored_payload)
+            .map_err(|e| AppError::Internal(format!("Failed to serialize crash report: {e}")))?;
+        let gz = gzipBytes(&raw_json)
+            .map_err(|e| AppError::Internal(format!("Failed to compress crash report: {e}")))?;
+
+        r2.putObject(
+            r2.crashesBucket(),
+            &key,
+            gz,
+            "application/json",
+            Some("gzip"),
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, key = %key, "Failed to upload crash report to R2");
+            AppError::ServiceUnavailable("Failed to store crash report".into())
+        })?;
+
+        (true, Some(key))
+    } else {
+        (false, None)
+    };
+
+    let webhook_notified = match state.crash_webhook_url.as_deref() {
+        Some(url) => sendCrashWebhook(url, &req, r2_key.as_deref()).await,
+        None => false,
+    };
+
+    Ok(Json(CrashReportIngestResponse {
+        status: "ok",
+        report_id: req.report_id,
+        stored,
+        r2_key,
+        webhook_notified,
+    }))
+}
+
+fn validateCrashReport(req: &CrashReportIngestRequest) -> Result<()> {
+    if !matches!(req.kind.as_str(), "daemon_panic" | "game_fault") {
+        return Err(AppError::BadRequest(
+            "kind must be `daemon_panic` or `game_fault`".into(),
+        ));
+    }
+    if req.report_id.is_empty()
+        || req.report_id.len() > 64
+        || !req
+            .report_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(AppError::BadRequest(
+            "report_id must be 1..=64 ASCII alphanumeric, `-`, or `_` characters".into(),
+        ));
+    }
+    if req.app_version.trim().is_empty() || req.app_version.len() > 64 {
+        return Err(AppError::BadRequest(
+            "app_version must be 1..=64 bytes".into(),
+        ));
+    }
+    if req.branch.trim().is_empty() || req.branch.len() > 32 {
+        return Err(AppError::BadRequest("branch must be 1..=32 bytes".into()));
+    }
+    if let Some(edition) = &req.edition {
+        if edition.len() > 32 {
+            return Err(AppError::BadRequest("edition must be <= 32 bytes".into()));
+        }
+    }
+    if let Some(os_version) = &req.os_version {
+        if os_version.len() > 128 {
+            return Err(AppError::BadRequest(
+                "os_version must be <= 128 bytes".into(),
+            ));
+        }
+    }
+    if req.summary.trim().is_empty() || req.summary.len() > MAX_CRASH_SUMMARY_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "summary must be 1..={MAX_CRASH_SUMMARY_BYTES} bytes"
+        )));
+    }
+    if req.crash_text.trim().is_empty() || req.crash_text.len() > MAX_CRASH_TEXT_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "crash_text must be 1..={MAX_CRASH_TEXT_BYTES} bytes"
+        )));
+    }
+    if let Some(log_tail) = &req.log_tail {
+        if log_tail.len() > MAX_CRASH_LOG_TAIL_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "log_tail must be <= {MAX_CRASH_LOG_TAIL_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn buildCrashReportR2Key(now: DateTime<Utc>, kind: &str, report_id: &str) -> String {
+    format!(
+        "crashes/{}/{}_{}_{}.json.gz",
+        now.format("%Y-%m"),
+        now.format("%Y%m%d_%H%M%S"),
+        kind,
+        report_id
+    )
+}
+
+async fn sendCrashWebhook(
+    webhook_url: &str,
+    req: &CrashReportIngestRequest,
+    r2_key: Option<&str>,
+) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return false;
+    };
+
+    let color: u32 = if req.kind == "daemon_panic" {
+        0xE11D48
+    } else {
+        0xF59E0B
+    };
+    let title = format!(
+        "[{}] Umapyon {} ({})",
+        req.kind, req.app_version, req.branch
+    );
+    let excerpt = sanitizeCodeBlock(&truncateChars(&req.crash_text, 1200));
+    let description = format!(
+        "**{}**\n```text\n{}\n```",
+        truncateChars(&req.summary, 300),
+        excerpt
+    );
+
+    let mut fields = vec![serde_json::json!({
+        "name": "Report ID",
+        "value": format!("`{}`", req.report_id),
+        "inline": true
+    })];
+    if let Some(edition) = req.edition.as_deref().filter(|s| !s.is_empty()) {
+        fields.push(serde_json::json!({
+            "name": "Edition",
+            "value": edition,
+            "inline": true
+        }));
+    }
+    if let Some(os_version) = req.os_version.as_deref().filter(|s| !s.is_empty()) {
+        fields.push(serde_json::json!({
+            "name": "OS",
+            "value": os_version,
+            "inline": true
+        }));
+    }
+    if let Some(key) = r2_key {
+        fields.push(serde_json::json!({
+            "name": "R2 Object",
+            "value": format!("`{key}`"),
+            "inline": false
+        }));
+    }
+
+    let payload = serde_json::json!({
+        "embeds": [{
+            "title": truncateChars(&title, 250),
+            "description": truncateChars(&description, 3900),
+            "color": color,
+            "fields": fields,
+            "timestamp": req.occurred_at.to_rfc3339(),
+        }]
+    });
+
+    match client.post(webhook_url).json(&payload).send().await {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            tracing::warn!(
+                status = %resp.status(),
+                report_id = %req.report_id,
+                "Crash report Discord webhook returned non-success status"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                report_id = %req.report_id,
+                "Failed to deliver crash report Discord webhook"
+            );
+            false
+        }
+    }
+}
+
+fn truncateChars(input: &str, max_chars: usize) -> String {
+    let mut out: String = input.chars().take(max_chars).collect();
+    if input.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+fn sanitizeCodeBlock(input: &str) -> String {
+    input.replace("```", "'''")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +784,7 @@ mod tests {
             auth_backend: AuthBackend::fromEnv(),
             r2: None,
             signing: SigningConfig::default(),
+            crash_webhook_url: None,
         }
     }
 
@@ -620,5 +867,87 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Unknown batch item type"));
+    }
+
+    #[tokio::test]
+    async fn crashReportAcceptsValidGzippedReportAndEnforcesValidationAndSigning() {
+        let state = testState();
+        let payload = serde_json::json!({
+            "report_id": "abc123def456_01",
+            "kind": "daemon_panic",
+            "occurred_at": "2026-12-14T01:00:00Z",
+            "app_version": "0.1.0",
+            "branch": "beta",
+            "edition": "global",
+            "os_version": "Windows 10.0.22631",
+            "summary": "panic at src/main.rs:42: index out of bounds",
+            "crash_text": "thread 'main' panicked at src/main.rs:42",
+            "log_tail": "line 1\nline 2"
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Encoding", "gzip".parse().unwrap());
+
+        let Json(resp) = crashReport(State(state.clone()), headers, Bytes::from(gz))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.report_id, "abc123def456_01");
+        assert!(!resp.stored);
+        assert!(resp.r2_key.is_none());
+        assert!(!resp.webhook_notified);
+
+        let bad_kind = serde_json::json!({
+            "report_id": "abc123",
+            "kind": "unknown_kind",
+            "occurred_at": "2026-12-14T01:00:00Z",
+            "app_version": "0.1.0",
+            "branch": "beta",
+            "summary": "oops",
+            "crash_text": "trace"
+        });
+        let err = crashReport(
+            State(state.clone()),
+            HeaderMap::new(),
+            Bytes::from(serde_json::to_vec(&bad_kind).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+
+        let bad_id = serde_json::json!({
+            "report_id": "../escape",
+            "kind": "game_fault",
+            "occurred_at": "2026-12-14T01:00:00Z",
+            "app_version": "0.1.0",
+            "branch": "beta",
+            "summary": "fault",
+            "crash_text": "=== fault #1"
+        });
+        let err = crashReport(
+            State(state.clone()),
+            HeaderMap::new(),
+            Bytes::from(serde_json::to_vec(&bad_id).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+
+        let oversized = vec![b'a'; MAX_CRASH_REPORT_BYTES + 1];
+        let err = crashReport(State(state), HeaderMap::new(), Bytes::from(oversized))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::PayloadTooLarge(_)));
+
+        let mut enforced = testState();
+        enforced.signing.required = true;
+        let err = crashReport(State(enforced), HeaderMap::new(), Bytes::from(raw))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)));
     }
 }

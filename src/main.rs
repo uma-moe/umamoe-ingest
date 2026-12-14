@@ -37,9 +37,10 @@ async fn main() {
     let r2 = match R2Client::fromEnv() {
         Some(client) => {
             info!(
-                "Cloudflare R2 configured (runs={}, replays={})",
+                "Cloudflare R2 configured (runs={}, replays={}, crashes={})",
                 client.runsBucket(),
-                client.replaysBucket()
+                client.replaysBucket(),
+                client.crashesBucket()
             );
             Some(Arc::new(client))
         }
@@ -49,11 +50,20 @@ async fn main() {
         }
     };
 
+    let crash_webhook_url = std::env::var("INGEST_CRASH_DISCORD_WEBHOOK_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+    if crash_webhook_url.is_some() {
+        info!("Crash report Discord webhook configured");
+    }
+
     let signing = SigningConfig::fromEnv();
     if signing.isEnforced() {
         info!(
-            "Companion HMAC integrity guard enforced ({} key(s), max_skew={}s)",
+            "Companion HMAC integrity guard enforced ({} key(s), {} bypass key(s), max_skew={}s)",
             signing.keys.len(),
+            signing.bypass_key_ids.len(),
             signing.max_skew_secs
         );
     } else {
@@ -65,6 +75,7 @@ async fn main() {
         auth_backend,
         r2,
         signing,
+        crash_webhook_url,
     };
 
     let app = http::createRouter(state);

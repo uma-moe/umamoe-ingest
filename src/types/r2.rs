@@ -25,4 +25,5 @@ pub struct R2Config {
     pub secret_access_key: String,
     pub runs_bucket: String,
     pub replays_bucket: String,
+    pub crashes_bucket: String,
 }

@@ -37,6 +37,10 @@ pub(crate) const MAX_RUN_PARENTS_BYTES: usize = 8_192;
 pub(crate) const MAX_RUN_SPARKS_BYTES: usize = 8_192;
 pub(crate) const MAX_RUN_SUMMARY_METRICS_BYTES: usize = 16_384;
 pub(crate) const MAX_REPLAY_SUMMARY_BYTES: usize = 8_192;
+pub(crate) const MAX_CRASH_REPORT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_CRASH_SUMMARY_BYTES: usize = 512;
+pub(crate) const MAX_CRASH_TEXT_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_CRASH_LOG_TAIL_BYTES: usize = 64 * 1024;
 
 pub(crate) const FORBIDDEN_AUTH_KEYS: &[&str] = &[
     "auth_key",
@@ -58,6 +62,7 @@ pub(crate) const FORBIDDEN_AUTH_KEYS: &[&str] = &[
 #[derive(Clone, Debug, Default)]
 pub struct SigningConfig {
     pub keys: HashMap<String, Vec<u8>>,
+    pub bypass_key_ids: HashSet<String>,
     pub revoked_key_ids: HashSet<String>,
     pub max_skew_secs: i64,
     pub required: bool,
@@ -578,4 +583,31 @@ pub struct BatchIngestResponse {
     pub skipped: usize,
     pub failed: usize,
     pub results: Vec<BatchIngestItemResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrashReportIngestRequest {
+    pub report_id: String,
+    pub kind: String,
+    pub occurred_at: DateTime<Utc>,
+    pub app_version: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    pub summary: String,
+    pub crash_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CrashReportIngestResponse {
+    pub status: &'static str,
+    pub report_id: String,
+    pub stored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r2_key: Option<String>,
+    pub webhook_notified: bool,
 }

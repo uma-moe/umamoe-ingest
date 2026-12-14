@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use axum::http::{header::CONTENT_ENCODING, HeaderMap};
@@ -10,8 +10,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::ingest::{AppError, Result};
-use crate::types::companion::{DEFAULT_SIGNING_MAX_SKEW_SECS, FORBIDDEN_AUTH_KEYS};
 pub use crate::types::companion::SigningConfig;
+use crate::types::companion::{DEFAULT_SIGNING_MAX_SKEW_SECS, FORBIDDEN_AUTH_KEYS};
 
 pub const MAX_DECOMPRESSED_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -25,15 +25,18 @@ impl SigningConfig {
                 .as_deref()
                 .unwrap_or(""),
         );
-        let revoked_key_ids = std::env::var("INGEST_REVOKED_KEY_IDS")
-            .ok()
-            .map(|raw| {
-                raw.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let bypass_key_ids = parseCommaSet(
+            std::env::var("INGEST_SIGNING_BYPASS_KEY_IDS")
+                .ok()
+                .as_deref()
+                .unwrap_or(""),
+        );
+        let revoked_key_ids = parseCommaSet(
+            std::env::var("INGEST_REVOKED_KEY_IDS")
+                .ok()
+                .as_deref()
+                .unwrap_or(""),
+        );
         let max_skew_secs = std::env::var("INGEST_SIGNING_MAX_SKEW_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<i64>().ok())
@@ -45,6 +48,7 @@ impl SigningConfig {
 
         Self {
             keys,
+            bypass_key_ids,
             revoked_key_ids,
             max_skew_secs,
             required,
@@ -54,6 +58,13 @@ impl SigningConfig {
     pub fn isEnforced(&self) -> bool {
         self.required
     }
+}
+
+fn parseCommaSet(raw: &str) -> HashSet<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn parseSigningKeys(raw: &str) -> HashMap<String, Vec<u8>> {
@@ -83,6 +94,25 @@ fn parseSigningKeys(raw: &str) -> HashMap<String, Vec<u8>> {
 /// Decompresses `Content-Encoding: gzip` / `x-gzip` request bodies with a strict 32 MiB cap
 /// to guard against zip bombs.
 pub fn decodeRequestBody<'a>(headers: &HeaderMap, raw_body: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    decodeRequestBodyInner(headers, raw_body, None, MAX_DECOMPRESSED_BODY_BYTES)
+}
+
+/// Decompresses `Content-Encoding: gzip` / `x-gzip` request bodies while enforcing `max_bytes`
+/// on both raw identity bodies and decompressed output.
+pub fn decodeRequestBodyWithLimit<'a>(
+    headers: &HeaderMap,
+    raw_body: &'a [u8],
+    max_bytes: usize,
+) -> Result<Cow<'a, [u8]>> {
+    decodeRequestBodyInner(headers, raw_body, Some(max_bytes), max_bytes)
+}
+
+fn decodeRequestBodyInner<'a>(
+    headers: &HeaderMap,
+    raw_body: &'a [u8],
+    max_identity_bytes: Option<usize>,
+    max_decompressed_bytes: usize,
+) -> Result<Cow<'a, [u8]>> {
     let encoding = headers
         .get(CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -90,19 +120,28 @@ pub fn decodeRequestBody<'a>(headers: &HeaderMap, raw_body: &'a [u8]) -> Result<
         .map(str::to_ascii_lowercase);
 
     match encoding.as_deref() {
-        None | Some("") | Some("identity") => Ok(Cow::Borrowed(raw_body)),
+        None | Some("") | Some("identity") => {
+            if let Some(limit) = max_identity_bytes {
+                if raw_body.len() > limit {
+                    return Err(AppError::PayloadTooLarge(format!(
+                        "Request body exceeds {limit} byte limit"
+                    )));
+                }
+            }
+            Ok(Cow::Borrowed(raw_body))
+        }
         Some("gzip") | Some("x-gzip") => {
             let decoder = GzDecoder::new(raw_body);
-            let mut limited = decoder.take((MAX_DECOMPRESSED_BODY_BYTES + 1) as u64);
+            let mut limited = decoder.take((max_decompressed_bytes + 1) as u64);
             let mut out = Vec::new();
             limited
                 .read_to_end(&mut out)
                 .map_err(|e| AppError::BadRequest(format!("Invalid gzip request body: {e}")))?;
 
-            if out.len() > MAX_DECOMPRESSED_BODY_BYTES {
-                return Err(AppError::PayloadTooLarge(
-                    "Decompressed request body exceeds 32 MiB limit".into(),
-                ));
+            if out.len() > max_decompressed_bytes {
+                return Err(AppError::PayloadTooLarge(format!(
+                    "Decompressed request body exceeds {max_decompressed_bytes} byte limit"
+                )));
             }
 
             Ok(Cow::Owned(out))
@@ -161,18 +200,25 @@ fn integrityGuardAt(
         return Ok(());
     }
 
-    let producer = headerStr(headers, "X-Companion-Producer")
-        .ok_or_else(|| AppError::Forbidden("Missing X-Companion-Producer header".into()))?;
     let key_id = headerStr(headers, "X-Companion-Key-Id")
         .ok_or_else(|| AppError::Forbidden("Missing X-Companion-Key-Id header".into()))?;
+
+    if signing.revoked_key_ids.contains(key_id) {
+        return Err(AppError::Forbidden(
+            "Companion signing key is revoked".into(),
+        ));
+    }
+
+    if matchesBypassKeyId(&signing.bypass_key_ids, key_id) {
+        return Ok(());
+    }
+
+    let producer = headerStr(headers, "X-Companion-Producer")
+        .ok_or_else(|| AppError::Forbidden("Missing X-Companion-Producer header".into()))?;
     let timestamp_str = headerStr(headers, "X-Companion-Timestamp")
         .ok_or_else(|| AppError::Forbidden("Missing X-Companion-Timestamp header".into()))?;
     let signature_hex = headerStr(headers, "X-Companion-Signature")
         .ok_or_else(|| AppError::Forbidden("Missing X-Companion-Signature header".into()))?;
-
-    if signing.revoked_key_ids.contains(key_id) {
-        return Err(AppError::Forbidden("Companion signing key is revoked".into()));
-    }
 
     let secret = signing
         .keys
@@ -196,13 +242,32 @@ fn integrityGuardAt(
     let body_hash = hex::encode(hasher.finalize());
 
     let message = format!("{key_id}|{producer}|{timestamp_str}|{body_hash}");
-    let mut mac =
-        HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts any key length");
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts any key length");
     mac.update(message.as_bytes());
     mac.verify_slice(&sig_bytes)
         .map_err(|_| AppError::Forbidden("Invalid companion HMAC signature".into()))?;
 
     Ok(())
+}
+
+fn matchesBypassKeyId(bypass_key_ids: &HashSet<String>, candidate: &str) -> bool {
+    let candidate_bytes = candidate.as_bytes();
+    let mut matched = false;
+    for configured in bypass_key_ids {
+        matched |= constantTimeEq(configured.as_bytes(), candidate_bytes);
+    }
+    matched
+}
+
+fn constantTimeEq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn headerStr<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -251,6 +316,7 @@ mod tests {
 
         let mut cfg = SigningConfig {
             keys,
+            bypass_key_ids: HashSet::new(),
             revoked_key_ids: HashSet::new(),
             max_skew_secs: 300,
             required: true,
@@ -261,10 +327,19 @@ mod tests {
         let sig = signMessage(&secret, "k1", "umamoe-companion/1.0", now, body);
 
         let mut headers = HeaderMap::new();
-        headers.insert("X-Companion-Producer", HeaderValue::from_static("umamoe-companion/1.0"));
+        headers.insert(
+            "X-Companion-Producer",
+            HeaderValue::from_static("umamoe-companion/1.0"),
+        );
         headers.insert("X-Companion-Key-Id", HeaderValue::from_static("k1"));
-        headers.insert("X-Companion-Timestamp", HeaderValue::from_str(&now.to_string()).unwrap());
-        headers.insert("X-Companion-Signature", HeaderValue::from_str(&sig).unwrap());
+        headers.insert(
+            "X-Companion-Timestamp",
+            HeaderValue::from_str(&now.to_string()).unwrap(),
+        );
+        headers.insert(
+            "X-Companion-Signature",
+            HeaderValue::from_str(&sig).unwrap(),
+        );
 
         assert!(integrityGuardAt(&cfg, &headers, body, now).is_ok());
 
@@ -289,9 +364,71 @@ mod tests {
     }
 
     #[test]
+    fn integrityGuardSupportsKeyZeroAndBypassKeyIdsWithRevocationPrecedence() {
+        let secret = hex::decode("00112233445566778899aabbccddeeff").unwrap();
+        let mut keys = HashMap::new();
+        keys.insert("0".to_string(), secret.clone());
+
+        let mut bypass_key_ids = HashSet::new();
+        bypass_key_ids.insert("-1234567890".to_string());
+
+        let mut cfg = SigningConfig {
+            keys,
+            bypass_key_ids,
+            revoked_key_ids: HashSet::new(),
+            max_skew_secs: 300,
+            required: true,
+        };
+
+        let body = br#"{"name":"Trainer"}"#;
+        let now = 1_764_633_600_i64;
+        let sig = signMessage(&secret, "0", "umamoe-companion", now, body);
+
+        let mut signed_headers = HeaderMap::new();
+        signed_headers.insert(
+            "X-Companion-Producer",
+            HeaderValue::from_static("umamoe-companion"),
+        );
+        signed_headers.insert("X-Companion-Key-Id", HeaderValue::from_static("0"));
+        signed_headers.insert(
+            "X-Companion-Timestamp",
+            HeaderValue::from_str(&now.to_string()).unwrap(),
+        );
+        signed_headers.insert(
+            "X-Companion-Signature",
+            HeaderValue::from_str(&sig).unwrap(),
+        );
+        assert!(integrityGuardAt(&cfg, &signed_headers, body, now).is_ok());
+
+        // Configured bypass key ID passes with only X-Companion-Key-Id
+        let mut bypass_headers = HeaderMap::new();
+        bypass_headers.insert(
+            "X-Companion-Key-Id",
+            HeaderValue::from_static("-1234567890"),
+        );
+        assert!(integrityGuardAt(&cfg, &bypass_headers, body, now).is_ok());
+
+        // Unconfigured negative key ID (such as legacy -1) is rejected
+        let mut legacy_headers = HeaderMap::new();
+        legacy_headers.insert("X-Companion-Key-Id", HeaderValue::from_static("-1"));
+        assert!(matches!(
+            integrityGuardAt(&cfg, &legacy_headers, body, now).unwrap_err(),
+            AppError::Forbidden(_)
+        ));
+
+        // Revoking a bypass key ID overrides the bypass immediately
+        cfg.revoked_key_ids.insert("-1234567890".to_string());
+        assert!(matches!(
+            integrityGuardAt(&cfg, &bypass_headers, body, now).unwrap_err(),
+            AppError::Forbidden(_)
+        ));
+    }
+
+    #[test]
     fn integrityGuardAllowsUnsignedWhenUnconfiguredInLocalDev() {
         let cfg = SigningConfig {
             keys: HashMap::new(),
+            bypass_key_ids: HashSet::new(),
             revoked_key_ids: HashSet::new(),
             max_skew_secs: 300,
             required: false,
@@ -303,6 +440,7 @@ mod tests {
         with_keys.insert("dev-key".to_string(), vec![0xAA; 16]);
         let dev_cfg = SigningConfig {
             keys: with_keys,
+            bypass_key_ids: HashSet::new(),
             revoked_key_ids: HashSet::new(),
             max_skew_secs: 300,
             required: false,

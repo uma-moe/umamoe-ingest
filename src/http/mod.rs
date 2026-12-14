@@ -45,6 +45,7 @@ pub fn createRouter(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/ingest/crash-report", post(companion::crashReport))
         .merge(protected_routes)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(CorsLayer::permissive())
@@ -78,6 +79,7 @@ mod tests {
             auth_backend: auth::AuthBackend::fromEnv(),
             r2: None,
             signing: SigningConfig::default(),
+            crash_webhook_url: None,
         };
         let app = createRouter(state.clone());
         let response = app
@@ -118,6 +120,18 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
+
+        // Crash reports do not require user session auth (signed by companion HMAC instead).
+        let crash_bad = app
+            .clone()
+            .oneshot(
+                Request::post("/ingest/crash-report")
+                    .body(Body::from("not json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(crash_bad.status(), StatusCode::BAD_REQUEST);
 
         // Invalid uploads must fail before opening a database transaction.
         for append in [false, true] {

@@ -13,6 +13,7 @@ pub struct AppState {
     pub auth_backend: AuthBackend,
     pub r2: Option<Arc<R2Client>>,
     pub signing: SigningConfig,
+    pub crash_webhook_url: Option<String>,
 }
 
 /// Optional query parameters for the ingest endpoint.

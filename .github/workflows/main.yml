@@ -166,6 +166,12 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_COMPANION_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_COMPANION_SECRET_ACCESS_KEY }}
+          INGEST_SIGNING_KEYS: ${{ secrets.INGEST_SIGNING_KEYS }}
+          INGEST_SIGNING_BYPASS_KEY_IDS: ${{ secrets.INGEST_SIGNING_BYPASS_KEY_IDS }}
+          INGEST_REVOKED_KEY_IDS: ${{ secrets.INGEST_REVOKED_KEY_IDS }}
+          INGEST_SIGNING_REQUIRED: ${{ secrets.INGEST_SIGNING_REQUIRED }}
+          R2_CRASHES_BUCKET: ${{ secrets.R2_CRASHES_BUCKET }}
+          INGEST_CRASH_DISCORD_WEBHOOK_URL: ${{ secrets.INGEST_CRASH_DISCORD_WEBHOOK_URL }}
         run: |
           set -euo pipefail
 
@@ -184,6 +190,24 @@ jobs:
               printf 'R2_RUNS_BUCKET=%s\n' "$R2_RUNS_BUCKET"
               printf 'R2_REPLAYS_BUCKET=%s\n' "$R2_REPLAYS_BUCKET"
             } >> "$local_companion_env"
+            if [ -n "${R2_CRASHES_BUCKET:-}" ]; then
+              printf 'R2_CRASHES_BUCKET=%s\n' "$R2_CRASHES_BUCKET" >> "$local_companion_env"
+            fi
+          fi
+          if [ -n "${INGEST_CRASH_DISCORD_WEBHOOK_URL:-}" ]; then
+            printf 'INGEST_CRASH_DISCORD_WEBHOOK_URL=%s\n' "$INGEST_CRASH_DISCORD_WEBHOOK_URL" >> "$local_companion_env"
+          fi
+          if [ -n "${INGEST_SIGNING_KEYS:-}" ]; then
+            printf 'INGEST_SIGNING_KEYS=%s\n' "$INGEST_SIGNING_KEYS" >> "$local_companion_env"
+          fi
+          if [ -n "${INGEST_SIGNING_BYPASS_KEY_IDS:-}" ]; then
+            printf 'INGEST_SIGNING_BYPASS_KEY_IDS=%s\n' "$INGEST_SIGNING_BYPASS_KEY_IDS" >> "$local_companion_env"
+          fi
+          if [ -n "${INGEST_REVOKED_KEY_IDS:-}" ]; then
+            printf 'INGEST_REVOKED_KEY_IDS=%s\n' "$INGEST_REVOKED_KEY_IDS" >> "$local_companion_env"
+          fi
+          if [ -n "${INGEST_SIGNING_REQUIRED:-}" ]; then
+            printf 'INGEST_SIGNING_REQUIRED=%s\n' "$INGEST_SIGNING_REQUIRED" >> "$local_companion_env"
           fi
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR'"
@@ -339,6 +363,12 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_COMPANION_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_COMPANION_SECRET_ACCESS_KEY }}
+          INGEST_SIGNING_KEYS: ${{ secrets.INGEST_SIGNING_KEYS }}
+          INGEST_SIGNING_BYPASS_KEY_IDS: ${{ secrets.INGEST_SIGNING_BYPASS_KEY_IDS }}
+          INGEST_REVOKED_KEY_IDS: ${{ secrets.INGEST_REVOKED_KEY_IDS }}
+          INGEST_SIGNING_REQUIRED: ${{ secrets.INGEST_SIGNING_REQUIRED }}
+          R2_CRASHES_BUCKET: ${{ secrets.R2_CRASHES_BUCKET }}
+          INGEST_CRASH_DISCORD_WEBHOOK_URL: ${{ secrets.INGEST_CRASH_DISCORD_WEBHOOK_URL }}
         run: |
           set -euo pipefail
 
@@ -357,6 +387,24 @@ jobs:
               printf 'R2_RUNS_BUCKET=%s\n' "$R2_RUNS_BUCKET"
               printf 'R2_REPLAYS_BUCKET=%s\n' "$R2_REPLAYS_BUCKET"
             } >> "$local_companion_env"
+            if [ -n "${R2_CRASHES_BUCKET:-}" ]; then
+              printf 'R2_CRASHES_BUCKET=%s\n' "$R2_CRASHES_BUCKET" >> "$local_companion_env"
+            fi
+          fi
+          if [ -n "${INGEST_CRASH_DISCORD_WEBHOOK_URL:-}" ]; then
+            printf 'INGEST_CRASH_DISCORD_WEBHOOK_URL=%s\n' "$INGEST_CRASH_DISCORD_WEBHOOK_URL" >> "$local_companion_env"
+          fi
+          if [ -n "${INGEST_SIGNING_KEYS:-}" ]; then
+            printf 'INGEST_SIGNING_KEYS=%s\n' "$INGEST_SIGNING_KEYS" >> "$local_companion_env"
+          fi
+          if [ -n "${INGEST_SIGNING_BYPASS_KEY_IDS:-}" ]; then
+            printf 'INGEST_SIGNING_BYPASS_KEY_IDS=%s\n' "$INGEST_SIGNING_BYPASS_KEY_IDS" >> "$local_companion_env"
+          fi
+          if [ -n "${INGEST_REVOKED_KEY_IDS:-}" ]; then
+            printf 'INGEST_REVOKED_KEY_IDS=%s\n' "$INGEST_REVOKED_KEY_IDS" >> "$local_companion_env"
+          fi
+          if [ -n "${INGEST_SIGNING_REQUIRED:-}" ]; then
+            printf 'INGEST_SIGNING_REQUIRED=%s\n' "$INGEST_SIGNING_REQUIRED" >> "$local_companion_env"
           fi
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR'"

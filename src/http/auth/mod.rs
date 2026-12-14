@@ -117,7 +117,8 @@ async fn authorizeRequest(
         );
         return match backend.verifyCompanionToken(context, companion_token).await {
             Ok(response)
-                if response.valid && response.credential.as_deref() == Some("companion_session") =>
+                if response.valid
+                    && response.credential.as_deref() == Some("companion_session") =>
             {
                 let user_id = response.userId();
                 if user_id.is_none() {
@@ -140,9 +141,7 @@ async fn authorizeRequest(
                     "Backend rejected companion session token for ingest request"
                 );
                 if response.error.as_deref() == Some("companion_session_scope_denied") {
-                    AuthDecision::Reject(AuthRejection::forbidden(
-                        "Companion session scope denied",
-                    ))
+                    AuthDecision::Reject(AuthRejection::forbidden("Companion session scope denied"))
                 } else {
                     AuthDecision::Reject(AuthRejection::unauthorized(
                         "Invalid companion session token",
@@ -195,9 +194,7 @@ async fn authorizeRequest(
                     "Backend rejected bearer token for ingest request"
                 );
                 if response.error.as_deref() == Some("companion_session_scope_denied") {
-                    AuthDecision::Reject(AuthRejection::forbidden(
-                        "Companion session scope denied",
-                    ))
+                    AuthDecision::Reject(AuthRejection::forbidden("Companion session scope denied"))
                 } else {
                     AuthDecision::Reject(AuthRejection::unauthorized("Invalid bearer token"))
                 }
