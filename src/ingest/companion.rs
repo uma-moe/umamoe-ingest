@@ -187,7 +187,7 @@ pub(crate) fn compactInspectedCharas(raw: &serde_json::Value) -> serde_json::Val
     serde_json::Value::Array(compacted)
 }
 
-fn skippedResponse(category: &str) -> CompanionIngestResponse {
+pub(super) fn skippedResponse(category: &str) -> CompanionIngestResponse {
     CompanionIngestResponse {
         status: "skipped",
         skipped: true,
@@ -1824,7 +1824,7 @@ pub async fn getHeartbeat(
     })
 }
 
-fn normalizeRegion(raw: &str) -> Result<String> {
+pub(super) fn normalizeRegion(raw: &str) -> Result<String> {
     let val = raw.trim().to_ascii_lowercase();
     match val.as_str() {
         "" => Ok("global".to_string()),
