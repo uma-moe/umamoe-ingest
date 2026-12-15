@@ -11,6 +11,7 @@ pub use crate::types::ingest::{
 
 mod character;
 pub mod companion;
+pub mod rewards;
 
 use character::{hasChanged, parseGameTime};
 

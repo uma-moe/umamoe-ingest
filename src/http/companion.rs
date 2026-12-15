@@ -435,6 +435,11 @@ async fn executeBatchItem(
             let resp = companion::ingestAchievements(&state.db, user_id, account_id, req).await?;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
+        "play_rewards" => {
+            let req = parseBatchPayload(item.payload)?;
+            let resp = ingest::rewards::ingestRewards(&state.db, user_id, account_id, req).await?;
+            Ok((resp.skipped, serializeBatchOk(&resp)?))
+        }
         "gacha_pulls" => {
             let req: GachaPullsIngestRequest = parseBatchPayload(item.payload)?;
             let resp = companion::ingestGachaPulls(&state.db, user_id, account_id, req).await?;

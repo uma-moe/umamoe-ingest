@@ -282,7 +282,7 @@ jobs:
 
   deploy_production:
     name: Deploy Production
-    if: always() && github.event_name != 'pull_request' && needs.deploy_beta.result == 'success'
+    if: always() && github.event_name != 'pull_request' && needs.deploy_beta.result == 'success' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     needs:
       - build
       - deploy_beta
