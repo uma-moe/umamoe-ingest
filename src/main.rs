@@ -29,7 +29,8 @@ async fn main() {
         .await
         .expect("Failed to connect to database");
 
-    info!("Connected to database");
+
+    info!("Connected to database (timing)");
 
     let auth_backend = AuthBackend::fromEnv();
     info!("Centralized backend authentication configured");
