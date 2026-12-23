@@ -38,6 +38,9 @@ pub(crate) const MAX_RUN_PARENTS_BYTES: usize = 8_192;
 pub(crate) const MAX_RUN_SPARKS_BYTES: usize = 8_192;
 pub(crate) const MAX_RUN_SUMMARY_METRICS_BYTES: usize = 16_384;
 pub(crate) const MAX_REPLAY_SUMMARY_BYTES: usize = 8_192;
+pub(crate) const MAX_ECONOMY_CARAT_DELTAS: usize = 100;
+pub(crate) const MAX_ECONOMY_ITEMS_BYTES: usize = 3_072;
+pub(crate) const MAX_ECONOMY_CARAT_DELTAS_BYTES: usize = 12_288;
 pub(crate) const MAX_CRASH_REPORT_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_CRASH_SUMMARY_BYTES: usize = 512;
 pub(crate) const MAX_CRASH_TEXT_BYTES: usize = 128 * 1024;
@@ -82,6 +85,7 @@ pub enum SyncCategory {
     Events,
     AnonAggregates,
     Trainees,
+    Economy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +102,8 @@ pub struct CompanionSyncPrefs {
     pub sync_events: bool,
     #[serde(default = "defaultTrue")]
     pub sync_trainees: bool,
+    #[serde(default = "defaultTrue")]
+    pub sync_economy: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -219,6 +225,8 @@ pub struct TraineeHintInput {
 pub struct CmResultIngestRequest {
     pub cm_id: i32,
     pub round_no: i16,
+    #[serde(default)]
+    pub region: Option<String>,
     #[serde(default = "defaultCmLeague")]
     pub league: String,
     pub group_id: Option<String>,
@@ -514,7 +522,133 @@ pub struct CmCharaStatInput {
 #[derive(Debug, Deserialize)]
 pub struct CmCharaStatsIngestRequest {
     pub cm_id: i32,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
     pub stats: Vec<CmCharaStatInput>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EconomyDailyTotalsInput {
+    #[serde(default)]
+    pub carats_free_in: i64,
+    #[serde(default)]
+    pub carats_free_out: i64,
+    #[serde(default)]
+    pub carats_paid_in: i64,
+    #[serde(default)]
+    pub carats_paid_out: i64,
+    #[serde(default)]
+    pub monies_in: i64,
+    #[serde(default)]
+    pub monies_out: i64,
+    #[serde(default)]
+    pub support_points_in: i64,
+    #[serde(default)]
+    pub support_points_out: i64,
+    #[serde(default)]
+    pub friend_points_in: i64,
+    #[serde(default)]
+    pub friend_points_out: i64,
+    #[serde(default)]
+    pub club_points_in: i64,
+    #[serde(default)]
+    pub club_points_out: i64,
+    #[serde(default)]
+    pub tp_used: i64,
+    #[serde(default)]
+    pub tp_recovered: i64,
+    #[serde(default)]
+    pub tp_resets: i32,
+    #[serde(default)]
+    pub tp_resets_carats: i32,
+    #[serde(default)]
+    pub tp_resets_item: i32,
+    #[serde(default)]
+    pub rp_used: i64,
+    #[serde(default)]
+    pub rp_recovered: i64,
+    #[serde(default)]
+    pub rp_resets: i32,
+    #[serde(default)]
+    pub rp_resets_carats: i32,
+    #[serde(default)]
+    pub rp_resets_item: i32,
+    #[serde(default)]
+    pub fans_gained: i64,
+    #[serde(default)]
+    pub items_in: std::collections::BTreeMap<i32, i64>,
+    #[serde(default)]
+    pub items_out: std::collections::BTreeMap<i32, i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EconomyBalancesInput {
+    pub carats_free: Option<i64>,
+    pub carats_paid: Option<i64>,
+    pub monies: Option<i64>,
+    pub support_points: Option<i64>,
+    pub friend_points: Option<i64>,
+    pub club_points: Option<i64>,
+    pub tp: Option<i32>,
+    pub max_tp: Option<i32>,
+    pub tp_max_recovery_time: Option<i64>,
+    pub rp: Option<i32>,
+    pub max_rp: Option<i32>,
+    pub rp_max_recovery_time: Option<i64>,
+    pub fans: Option<i64>,
+    #[serde(default)]
+    pub items: std::collections::BTreeMap<i32, i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaratDeltaInput {
+    pub observed_at: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_free: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_paid: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EconomyIngestRequest {
+    pub capture_id: String,
+    pub day: String,
+    pub observed_at: Option<DateTime<Utc>>,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    pub kind: String,
+    pub totals: Option<EconomyDailyTotalsInput>,
+    #[serde(default)]
+    pub carat_deltas: Vec<CaratDeltaInput>,
+    pub balances: Option<EconomyBalancesInput>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NormalizedFinalStats {
+    pub speed: Option<i16>,
+    pub stamina: Option<i16>,
+    pub power: Option<i16>,
+    pub guts: Option<i16>,
+    pub wit: Option<i16>,
+    pub total: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RunRollupDelta<'a> {
+    pub region: &'a str,
+    pub scenario_id: i32,
+    pub run_mode: &'a str,
+    pub rank_score: Option<i64>,
+    pub luck_score: Option<f64>,
+    pub sparks_3star_count: i64,
+    pub blue_stars: Option<i16>,
+    pub pink_stars: Option<i16>,
+    pub completed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Deserialize)]

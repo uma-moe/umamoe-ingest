@@ -11,6 +11,7 @@ pub use crate::types::ingest::{
 
 mod character;
 pub mod companion;
+pub mod economy;
 pub mod rewards;
 
 use character::{hasChanged, parseGameTime};
@@ -142,6 +143,15 @@ pub async fn ingestVeterans(
         updateCharacter(&mut tx, &account_id, chara).await?;
     }
 
+    let touched_ids: Vec<i64> = to_insert
+        .iter()
+        .chain(to_update.iter())
+        .map(|c| c.trained_chara_id)
+        .collect();
+    if !touched_ids.is_empty() {
+        companion::syncTrainingRunsFromVeterans(&mut tx, &account_id, &touched_ids).await?;
+    }
+
     tx.commit().await?;
 
     let total = (existing_ids.len() as i64) + inserted - deleted;
@@ -183,6 +193,7 @@ pub(crate) async fn isSyncEnabled(
         SyncCategory::Events => "sync_events",
         SyncCategory::AnonAggregates => "allow_anon_aggregates",
         SyncCategory::Trainees => "sync_trainees",
+        SyncCategory::Economy => "sync_economy",
     };
 
     let sql = format!("SELECT {column} FROM companion_sync_prefs WHERE account_id = $1");

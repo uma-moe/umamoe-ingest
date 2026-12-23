@@ -37,6 +37,7 @@ pub fn createRouter(state: AppState) -> Router {
         .route("/ingest/tt-cutoff", post(companion::ttCutoff))
         .route("/ingest/cm-chara-stats", post(companion::cmCharaStats))
         .route("/ingest/event-record", post(companion::eventRecord))
+        .route("/ingest/economy", post(companion::economy))
         .route("/ingest/batch", post(companion::batch))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -111,6 +112,7 @@ mod tests {
             "/ingest/tt-cutoff",
             "/ingest/cm-chara-stats",
             "/ingest/event-record",
+            "/ingest/economy",
             "/ingest/batch",
         ] {
             let response = app

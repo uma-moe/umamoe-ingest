@@ -15,12 +15,13 @@ use crate::r2::gzipBytes;
 use crate::types::companion::{
     AchievementsIngestRequest, BatchIngestItem, BatchIngestItemResult, BatchIngestRequest,
     BatchIngestResponse, CmCharaStatsIngestRequest, CmResultIngestRequest, CompanionIngestResponse,
-    CrashReportIngestRequest, CrashReportIngestResponse, EventRecordIngestRequest,
-    GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest, LohResultIngestRequest,
-    ProfileIngestRequest, RaceReplayIngestRequest, SupportRosterIngestRequest,
-    TraineesIngestRequest, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest,
-    TtCutoffIngestRequest, MAX_BATCH_ITEMS, MAX_CRASH_LOG_TAIL_BYTES, MAX_CRASH_REPORT_BYTES,
-    MAX_CRASH_SUMMARY_BYTES, MAX_CRASH_TEXT_BYTES,
+    CrashReportIngestRequest, CrashReportIngestResponse, EconomyIngestRequest,
+    EventRecordIngestRequest, GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest,
+    LohResultIngestRequest, ProfileIngestRequest, RaceReplayIngestRequest,
+    SupportRosterIngestRequest, TraineesIngestRequest, TrainingRunIngestRequest,
+    TrainingRunTurnsIngestRequest, TtCutoffIngestRequest, MAX_BATCH_ITEMS,
+    MAX_CRASH_LOG_TAIL_BYTES, MAX_CRASH_REPORT_BYTES, MAX_CRASH_SUMMARY_BYTES,
+    MAX_CRASH_TEXT_BYTES,
 };
 
 use super::{
@@ -308,6 +309,24 @@ pub async fn eventRecord(
     .map(Json)
 }
 
+pub async fn economy(
+    State(state): State<AppState>,
+    Query(params): Query<CompanionQueryParams>,
+    headers: HeaderMap,
+    authenticated: AuthenticatedUser,
+    body: Bytes,
+) -> Result<Json<CompanionIngestResponse>> {
+    let req: EconomyIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
+    ingest::economy::ingestEconomy(
+        &state.db,
+        authenticated.user_id,
+        params.account_id.as_deref(),
+        req,
+    )
+    .await
+    .map(Json)
+}
+
 pub async fn batch(
     State(state): State<AppState>,
     Query(params): Query<CompanionQueryParams>,
@@ -504,6 +523,12 @@ async fn executeBatchItem(
         "event_record" => {
             let req: EventRecordIngestRequest = parseBatchPayload(item.payload)?;
             let resp = companion::ingestEventRecord(&state.db, user_id, account_id, req).await?;
+            Ok((resp.skipped, serializeBatchOk(&resp)?))
+        }
+        "economy" => {
+            let req: EconomyIngestRequest = parseBatchPayload(item.payload)?;
+            let resp =
+                ingest::economy::ingestEconomy(&state.db, user_id, account_id, req).await?;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
         "veterans" => {
