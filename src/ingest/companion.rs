@@ -2400,6 +2400,17 @@ pub async fn ingestTrainingRun(
     })
 }
 
+fn normalizeReplayRaceKind(race_kind: &str, race_id: Option<i64>, cm_id: Option<i32>) -> &str {
+    if race_kind == "room_match"
+        && (cm_id.is_some_and(|id| id > 0)
+            || race_id.is_some_and(|id| (600_000..610_000).contains(&id)))
+    {
+        "cm"
+    } else {
+        race_kind
+    }
+}
+
 pub async fn ingestRaceReplay(
     db: &PgPool,
     r2: Option<&R2Client>,
@@ -2452,6 +2463,9 @@ pub async fn ingestRaceReplay(
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
 
+        let normalized_race_kind =
+            normalizeReplayRaceKind(&req.race_kind, req.race_id, req.cm_id);
+
         sqlx::query(
             r#"
             INSERT INTO race_replays (
@@ -2462,7 +2476,7 @@ pub async fn ingestRaceReplay(
         )
         .bind(replay_id)
         .bind(&account_id)
-        .bind(&req.race_kind)
+        .bind(normalized_race_kind)
         .bind(req.race_id)
         .bind(req.cm_id)
         .bind(&r2_key)
@@ -3683,5 +3697,16 @@ mod tests {
             ])),
         );
         assert_eq!(lbs, Some(vec![4, 3]));
+    }
+
+    #[test]
+    fn normalizesMisclassifiedCmReplayRaceKind() {
+        assert_eq!(normalizeReplayRaceKind("room_match", Some(600027), None), "cm");
+        assert_eq!(normalizeReplayRaceKind("room_match", Some(10504), Some(24)), "cm");
+        assert_eq!(
+            normalizeReplayRaceKind("room_match", Some(800013), None),
+            "room_match"
+        );
+        assert_eq!(normalizeReplayRaceKind("tt", Some(600027), None), "tt");
     }
 }
