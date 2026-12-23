@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
 pub(crate) const MAX_TRAINEES: usize = 2000;
 pub(crate) const MAX_TALENT_LEVEL: i16 = 5;
+pub(crate) const MAX_TRAINEE_HINTS: usize = 32;
 pub(crate) const MAX_ACHIEVEMENTS_BATCH: usize = 2000;
 pub(crate) const MAX_GACHA_PULLS_BATCH: usize = 2000;
 pub(crate) const MAX_CM_CHARA_STATS_BATCH: usize = 200;
@@ -200,10 +201,18 @@ pub struct TraineesIngestRequest {
     pub trainees: Vec<TraineeItemInput>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TraineeItemInput {
     pub card_id: i32,
     pub talent_level: i16,
+    pub rarity: Option<i16>,
+    pub hint_levels: Option<Vec<TraineeHintInput>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TraineeHintInput {
+    pub skill_id: i32,
+    pub level: i16,
 }
 
 #[derive(Debug, Deserialize)]

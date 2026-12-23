@@ -11,9 +11,10 @@ use crate::types::companion::{
     CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest, GachaPullsIngestRequest,
     HeartbeatResponse, InventorySource, LohRankingsIngestRequest, LohResultIngestRequest,
     ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
-    SyncCategory, TraineesIngestRequest, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest,
-    TrainingTurnInput, TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_ACHIEVEMENT_META_BYTES,
-    MAX_CM_CHARA_STATS_BATCH, MAX_CM_HISTORY_BYTES, MAX_CM_TEAM_BYTES, MAX_EVENT_DETAILS_BYTES,
+    SyncCategory, TraineeHintInput, TraineesIngestRequest, TrainingRunIngestRequest,
+    TrainingRunTurnsIngestRequest, TrainingTurnInput, TtCutoffIngestRequest,
+    MAX_ACHIEVEMENTS_BATCH, MAX_ACHIEVEMENT_META_BYTES, MAX_CM_CHARA_STATS_BATCH,
+    MAX_CM_HISTORY_BYTES, MAX_CM_TEAM_BYTES, MAX_EVENT_DETAILS_BYTES,
     MAX_EVENT_RANKING_PAYLOAD_BYTES, MAX_EVENT_RANKING_SNAPSHOTS_BATCH, MAX_GACHA_PULLS_BATCH,
     MAX_JSONB_DEPTH, MAX_LOH_BORDERS_BATCH, MAX_LOH_CHARA_STATS_BATCH, MAX_LOH_FINAL_INFO_BYTES,
     MAX_LOH_HONOR_DATA_BYTES, MAX_LOH_INSPECTED_CHARAS_BYTES, MAX_LOH_PAST_RESULTS_BATCH,
@@ -21,6 +22,7 @@ use crate::types::companion::{
     MAX_LOH_TEAM_MEMBERS_BYTES, MAX_LOH_TRAINED_CHARA_BYTES, MAX_REPLAY_SUMMARY_BYTES,
     MAX_ROSTER_CARDS, MAX_RUN_DECK_BYTES, MAX_RUN_FINAL_STATS_BYTES, MAX_RUN_PARENTS_BYTES,
     MAX_RUN_SPARKS_BYTES, MAX_RUN_SUMMARY_METRICS_BYTES, MAX_TALENT_LEVEL, MAX_TRAINEES,
+    MAX_TRAINEE_HINTS,
 };
 
 const MAX_TURNS_BATCH: usize = 200;
@@ -431,6 +433,32 @@ pub async fn ingestSupportRoster(
     })
 }
 
+fn validateTraineeHints(card_id: i32, hints: &[TraineeHintInput]) -> Result<()> {
+    if hints.len() > MAX_TRAINEE_HINTS {
+        return Err(AppError::BadRequest(format!(
+            "Too many hint levels for card_id {card_id}"
+        )));
+    }
+
+    let mut seen = HashSet::with_capacity(hints.len());
+    for hint in hints {
+        if hint.skill_id <= 0 || !(0..=5).contains(&hint.level) {
+            return Err(AppError::BadRequest(format!(
+                "Invalid skill or hint level for card_id {card_id}"
+            )));
+        }
+
+        if !seen.insert(hint.skill_id) {
+            return Err(AppError::BadRequest(format!(
+                "Duplicate skill_id {} for card_id {card_id}",
+                hint.skill_id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn validateTraineesRequest(req: &TraineesIngestRequest) -> Result<()> {
     if req.trainees.is_empty() {
         return Err(AppError::BadRequest(
@@ -456,6 +484,18 @@ pub(crate) fn validateTraineesRequest(req: &TraineesIngestRequest) -> Result<()>
                 trainee.talent_level, trainee.card_id
             )));
         }
+
+        if let Some(rarity) = trainee.rarity.filter(|stars| !(1..=5).contains(stars)) {
+            return Err(AppError::BadRequest(format!(
+                "Invalid rarity {rarity} for card_id {}",
+                trainee.card_id
+            )));
+        }
+
+        if let Some(hints) = &trainee.hint_levels {
+            validateTraineeHints(trainee.card_id, hints)?;
+        }
+
         if !seen.insert(trainee.card_id) {
             return Err(AppError::BadRequest(format!(
                 "Duplicate card_id {} in upload",
@@ -480,27 +520,32 @@ pub async fn ingestTrainees(
         return Ok(skippedResponse("trainees"));
     }
 
-    let card_ids: Vec<i32> = req.trainees.iter().map(|t| t.card_id).collect();
-    let talent_levels: Vec<i16> = req.trainees.iter().map(|t| t.talent_level).collect();
-
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
+    // Older clients omit upgrades. An explicit empty hint list is a confirmed observation.
     let res = sqlx::query(
         r#"
-        INSERT INTO trainer_trainees (account_id, region, card_id, talent_level, updated_at)
-        SELECT $1, $4, trainee.card_id, trainee.talent_level, NOW()
-        FROM UNNEST($2::int4[], $3::int2[]) AS trainee(card_id, talent_level)
+        INSERT INTO trainer_trainees AS saved (
+            account_id, region, card_id, talent_level, rarity, hint_levels, updated_at
+        )
+        SELECT $1, $2, card_id, talent_level, rarity, hint_levels, NOW()
+        FROM jsonb_to_recordset($3::jsonb) AS trainee(
+            card_id int, talent_level smallint, rarity smallint, hint_levels jsonb
+        )
         ON CONFLICT (account_id, region, card_id) DO UPDATE SET
             talent_level = EXCLUDED.talent_level,
+            rarity = COALESCE(EXCLUDED.rarity, saved.rarity),
+            hint_levels = COALESCE(EXCLUDED.hint_levels, saved.hint_levels),
             updated_at = NOW()
-        WHERE trainer_trainees.talent_level IS DISTINCT FROM EXCLUDED.talent_level
+        WHERE saved.talent_level IS DISTINCT FROM EXCLUDED.talent_level
+           OR (EXCLUDED.rarity IS NOT NULL AND saved.rarity IS DISTINCT FROM EXCLUDED.rarity)
+           OR (EXCLUDED.hint_levels IS NOT NULL AND saved.hint_levels IS DISTINCT FROM EXCLUDED.hint_levels)
         "#,
     )
     .bind(&account_id)
-    .bind(&card_ids)
-    .bind(&talent_levels)
     .bind(&region)
+    .bind(sqlx::types::Json(&req.trainees))
     .execute(&mut *tx)
     .await?;
     let upserted = res.rows_affected() as i64;
@@ -2550,6 +2595,9 @@ pub async fn ingestEventRecord(
 }
 
 #[cfg(test)]
+mod trainee_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::companion::{SupportRosterItemInput, TraineeItemInput};
@@ -2694,6 +2742,8 @@ mod tests {
                 .map(|id| TraineeItemInput {
                     card_id: *id,
                     talent_level: 1,
+                    rarity: None,
+                    hint_levels: None,
                 })
                 .collect(),
         }
