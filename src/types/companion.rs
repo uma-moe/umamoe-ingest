@@ -237,6 +237,8 @@ pub struct CmResultIngestRequest {
     pub final_rank: Option<i16>,
     #[serde(default = "defaultJsonArray")]
     pub team_json: serde_json::Value,
+    #[serde(default)]
+    pub is_partial: bool,
     pub recorded_at: Option<DateTime<Utc>>,
 }
 
@@ -369,6 +371,16 @@ pub struct RaceReplayIngestRequest {
     pub race_kind: String,
     pub race_id: Option<i64>,
     pub cm_id: Option<i32>,
+    #[serde(default)]
+    pub round_no: Option<i16>,
+    #[serde(default)]
+    pub race_num: Option<i16>,
+    #[serde(default)]
+    pub room_id: Option<i64>,
+    #[serde(default)]
+    pub course_id: Option<i32>,
+    #[serde(default)]
+    pub random_seed: Option<i32>,
     #[serde(default = "defaultJsonObject")]
     pub summary: serde_json::Value,
     pub replay_payload: serde_json::Value,

@@ -1056,6 +1056,98 @@ pub async fn ingestTrainees(
     })
 }
 
+fn reconcileCmRoundCounts(
+    existing: Option<(i16, i16)>,
+    incoming_wins: i16,
+    incoming_losses: i16,
+    replay_counts: (i16, i16),
+    is_partial: bool,
+) -> (i16, i16) {
+    let incoming_total = i32::from(incoming_wins.max(0)) + i32::from(incoming_losses.max(0));
+    let (mut wins, mut losses) = if let Some((old_wins, old_losses)) = existing {
+        let old_total = i32::from(old_wins.max(0)) + i32::from(old_losses.max(0));
+        if is_partial && old_total > incoming_total {
+            (old_wins, old_losses)
+        } else if is_partial && old_total == incoming_total && old_wins > incoming_wins {
+            (old_wins, old_losses)
+        } else {
+            (incoming_wins.max(0), incoming_losses.max(0))
+        }
+    } else {
+        (incoming_wins.max(0), incoming_losses.max(0))
+    };
+
+    let (replay_wins, replay_losses) = replay_counts;
+    let replay_total = i32::from(replay_wins.max(0)) + i32::from(replay_losses.max(0));
+    let cur_total = i32::from(wins) + i32::from(losses);
+    if replay_total > cur_total {
+        wins = wins.max(replay_wins);
+        losses = losses.max(replay_losses);
+    }
+
+    (wins, losses)
+}
+
+fn mergeCmTeamJson(existing: Option<&serde_json::Value>, incoming: &serde_json::Value) -> serde_json::Value {
+    let incoming_empty = match incoming {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+        _ => false,
+    };
+    if incoming_empty {
+        if let Some(old) = existing {
+            return old.clone();
+        }
+    }
+    let Some(old) = existing else {
+        return incoming.clone();
+    };
+    if let (Some(old_obj), Some(new_obj)) = (old.as_object(), incoming.as_object()) {
+        let mut merged = old_obj.clone();
+        for (k, v) in new_obj {
+            if k == "races" {
+                if let (Some(old_races), Some(new_races)) =
+                    (old_obj.get("races").and_then(serde_json::Value::as_array), v.as_array())
+                {
+                    let mut by_key: Vec<serde_json::Value> = old_races.clone();
+                    for race in new_races {
+                        let key_room = race.get("room_id").and_then(serde_json::Value::as_i64);
+                        let key_num = race.get("race_num").and_then(serde_json::Value::as_i64);
+                        let pos = by_key.iter().position(|existing_race| {
+                            (key_room.is_some()
+                                && existing_race.get("room_id").and_then(serde_json::Value::as_i64)
+                                    == key_room)
+                                || (key_room.is_none()
+                                    && key_num.is_some()
+                                    && existing_race
+                                        .get("race_num")
+                                        .and_then(serde_json::Value::as_i64)
+                                        == key_num)
+                        });
+                        if let Some(idx) = pos {
+                            by_key[idx] = race.clone();
+                        } else {
+                            by_key.push(race.clone());
+                        }
+                    }
+                    let candidate = serde_json::Value::Array(by_key);
+                    merged.insert(k.clone(), candidate);
+                    continue;
+                }
+            }
+            if !v.is_null() {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        let merged_val = serde_json::Value::Object(merged);
+        if serde_json::to_vec(&merged_val).is_ok_and(|b| b.len() <= MAX_CM_TEAM_BYTES) {
+            return merged_val;
+        }
+    }
+    incoming.clone()
+}
+
 pub async fn ingestCmResult(
     db: &PgPool,
     user_id: Uuid,
@@ -1079,6 +1171,56 @@ pub async fn ingestCmResult(
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
+    let existing: Option<(i16, i16, serde_json::Value)> = sqlx::query_as(
+        "SELECT wins, losses, team_json
+         FROM trainer_cm_results
+         WHERE account_id = $1 AND cm_id = $2 AND round_no = $3",
+    )
+    .bind(&account_id)
+    .bind(req.cm_id)
+    .bind(req.round_no)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let replay_counts: (i16, i16) = match sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(*) FILTER (WHERE owner_overview->>'won' = 'true'),
+                COUNT(*) FILTER (WHERE owner_overview->>'won' = 'false')
+         FROM race_replays
+         WHERE account_id = $1
+           AND cm_id = $2
+           AND round_no = $3
+           AND race_kind IN ('cm', 'champions_meeting')
+           AND owner_overview IS NOT NULL",
+    )
+    .bind(&account_id)
+    .bind(req.cm_id)
+    .bind(req.round_no)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok((w, l)) => (w.min(32767) as i16, l.min(32767) as i16),
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => (0, 0),
+        Err(err) => return Err(err.into()),
+    };
+
+    let is_partial = req.is_partial
+        || req
+            .team_json
+            .get("is_ticket_snapshot")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    let (resolved_wins, resolved_losses) = reconcileCmRoundCounts(
+        existing.as_ref().map(|(w, l, _)| (*w, *l)),
+        req.wins,
+        req.losses,
+        replay_counts,
+        is_partial,
+    );
+    let merged_team_json = mergeCmTeamJson(
+        existing.as_ref().map(|(_, _, tj)| tj),
+        &req.team_json,
+    );
+
     let recorded_at = req.recorded_at.unwrap_or_else(Utc::now);
     let res = sqlx::query(
         r#"
@@ -1094,7 +1236,7 @@ pub async fn ingestCmResult(
             losses = EXCLUDED.losses,
             final_rank = COALESCE(EXCLUDED.final_rank, trainer_cm_results.final_rank),
             team_json = EXCLUDED.team_json,
-            recorded_at = EXCLUDED.recorded_at,
+            recorded_at = GREATEST(trainer_cm_results.recorded_at, EXCLUDED.recorded_at),
             updated_at = NOW()
         WHERE (EXCLUDED.region IS NOT NULL AND trainer_cm_results.region IS DISTINCT FROM EXCLUDED.region)
            OR trainer_cm_results.league IS DISTINCT FROM EXCLUDED.league
@@ -1111,10 +1253,10 @@ pub async fn ingestCmResult(
     .bind(&region)
     .bind(req.league.trim())
     .bind(req.group_id)
-    .bind(req.wins)
-    .bind(req.losses)
+    .bind(resolved_wins)
+    .bind(resolved_losses)
     .bind(req.final_rank)
-    .bind(&req.team_json)
+    .bind(&merged_team_json)
     .bind(recorded_at)
     .execute(&mut *tx)
     .await?;
@@ -2411,6 +2553,131 @@ fn normalizeReplayRaceKind(race_kind: &str, race_id: Option<i64>, cm_id: Option<
     }
 }
 
+const SCENARIO_KEYS: &[&str] = &[
+    "race_scenario",
+    "raceScenario",
+    "simDataBase64",
+    "<SimDataBase64>k__BackingField",
+];
+
+fn stripRaceScenarios(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for key in SCENARIO_KEYS {
+                map.remove(*key);
+            }
+            for child in map.values_mut() {
+                stripRaceScenarios(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                stripRaceScenarios(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hasAnyRaceScenario(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            if SCENARIO_KEYS.iter().any(|k| {
+                map.get(*k)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            }) {
+                return true;
+            }
+            map.values().any(hasAnyRaceScenario)
+        }
+        serde_json::Value::Array(items) => items.iter().any(hasAnyRaceScenario),
+        _ => false,
+    }
+}
+
+fn extractFieldI64(sources: &[&serde_json::Value], keys: &[&str]) -> Option<i64> {
+    for src in sources {
+        let Some(obj) = src.as_object() else {
+            continue;
+        };
+        for key in keys {
+            if let Some(val) = obj.get(*key) {
+                if let Some(n) = val
+                    .as_i64()
+                    .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+                    .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extractReplayMeta(req: &RaceReplayIngestRequest) -> (Option<i16>, Option<i16>, Option<i64>, Option<i32>, Option<i32>) {
+    let payload = &req.replay_payload;
+    let data = payload
+        .get("data")
+        .filter(|v| v.is_object())
+        .unwrap_or(payload);
+    let room = data
+        .get("room_info")
+        .or_else(|| data.get("roomInfo"))
+        .unwrap_or(&serde_json::Value::Null);
+    let course_set = data
+        .get("race_course_set")
+        .or_else(|| data.get("raceCourseSet"))
+        .or_else(|| room.get("race_course_set"))
+        .or_else(|| room.get("raceCourseSet"))
+        .unwrap_or(&serde_json::Value::Null);
+    let sources = [data, room, payload, &req.summary];
+
+    let round_no = req
+        .round_no
+        .or_else(|| {
+            extractFieldI64(&sources, &["round_no", "roundNo"])
+                .and_then(|v| i16::try_from(v).ok())
+        })
+        .filter(|&r| (1..=3).contains(&r));
+    let race_num = req
+        .race_num
+        .or_else(|| {
+            extractFieldI64(&sources, &["race_num", "raceNum"])
+                .and_then(|v| i16::try_from(v).ok())
+        })
+        .filter(|&n| (1..=40).contains(&n));
+    let room_id = req
+        .room_id
+        .or_else(|| extractFieldI64(&sources, &["room_id", "roomId"]))
+        .filter(|&id| id > 0);
+    let course_id = req
+        .course_id
+        .or_else(|| {
+            extractFieldI64(&[course_set], &["id", "Id", "<Id>k__BackingField"])
+                .or_else(|| {
+                    extractFieldI64(
+                        &sources,
+                        &["course_id", "courseId", "CourseId", "<CourseId>k__BackingField"],
+                    )
+                })
+                .and_then(|v| i32::try_from(v).ok())
+        })
+        .filter(|&id| id > 0);
+    let random_seed = req.random_seed.or_else(|| {
+        let raw = extractFieldI64(
+            &sources,
+            &["random_seed", "randomSeed", "<RandomSeed>k__BackingField"],
+        )?;
+        i32::try_from(raw)
+            .ok()
+            .or_else(|| u32::try_from(raw).ok().map(|u| u as i32))
+    });
+    (round_no, race_num, room_id, course_id, random_seed)
+}
+
 pub async fn ingestRaceReplay(
     db: &PgPool,
     r2: Option<&R2Client>,
@@ -2430,48 +2697,87 @@ pub async fn ingestRaceReplay(
         return Ok(skippedResponse("replays"));
     }
 
-    let client = r2.ok_or_else(|| {
-        AppError::ServiceUnavailable("R2 storage is not configured for race replays".into())
-    })?;
-
     let replay_id = req.replay_id.unwrap_or_else(Uuid::new_v4);
+    if let Some((existing_account, existing_r2_key)) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT account_id, r2_key FROM race_replays WHERE replay_id = $1",
+    )
+    .bind(replay_id)
+    .fetch_optional(db)
+    .await?
+    {
+        if existing_account != account_id {
+            return Err(AppError::BadRequest(
+                "replay_id already exists for another account".into(),
+            ));
+        }
+        return Ok(CompanionIngestResponse {
+            status: "ok",
+            skipped: false,
+            reason: None,
+            inserted: 0,
+            updated: 0,
+            deleted: 0,
+            total: 1,
+            id: Some(replay_id),
+            r2_key: existing_r2_key,
+            r2_prefix: None,
+            r2_turns_prefix: None,
+        });
+    }
+
     let recorded_at = req.recorded_at.unwrap_or_else(Utc::now);
-    let month_bucket = recorded_at.format("%Y-%m");
-    let r2_key = format!("u/{account_id}/{month_bucket}/{replay_id}.json.gz");
+    let has_scenario = hasAnyRaceScenario(&req.replay_payload);
+    let (round_no, race_num, room_id, course_id, random_seed) = extractReplayMeta(&req);
+    let mut setup_json = req.replay_payload.clone();
+    stripRaceScenarios(&mut setup_json);
 
-    let json_bytes = serde_json::to_vec(&req.replay_payload)
-        .map_err(|e| AppError::Internal(format!("Failed to serialize replay: {e}")))?;
-    let gz_bytes = gzipBytes(&json_bytes)
-        .map_err(|e| AppError::Internal(format!("Failed to gzip replay: {e}")))?;
-    let size = gz_bytes.len() as i64;
-
-    client
-        .putObject(
-            client.replaysBucket(),
-            &r2_key,
-            gz_bytes,
-            "application/json",
-            Some("gzip"),
-        )
-        .await
-        .map_err(|e| {
-            tracing::error!("R2 putObject failed for {r2_key}: {e:?}");
-            AppError::ServiceUnavailable(format!("R2 upload failed: {e}"))
+    let (r2_key, size, sim_status) = if has_scenario {
+        let client = r2.ok_or_else(|| {
+            AppError::ServiceUnavailable("R2 storage is not configured for race replays".into())
         })?;
+        let month_bucket = recorded_at.format("%Y-%m");
+        let key = format!("u/{account_id}/{month_bucket}/{replay_id}.json.gz");
 
-    let db_result: Result<()> = async {
+        let json_bytes = serde_json::to_vec(&req.replay_payload)
+            .map_err(|e| AppError::Internal(format!("Failed to serialize replay: {e}")))?;
+        let gz_bytes = gzipBytes(&json_bytes)
+            .map_err(|e| AppError::Internal(format!("Failed to gzip replay: {e}")))?;
+        let gz_size = gz_bytes.len() as i64;
+
+        client
+            .putObject(
+                client.replaysBucket(),
+                &key,
+                gz_bytes,
+                "application/json",
+                Some("gzip"),
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("R2 putObject failed for {key}: {e:?}");
+                AppError::ServiceUnavailable(format!("R2 upload failed: {e}"))
+            })?;
+        (Some(key), Some(gz_size), "pending")
+    } else {
+        (None, None, "setup_only")
+    };
+
+    let db_result: Result<u64> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
 
         let normalized_race_kind =
             normalizeReplayRaceKind(&req.race_kind, req.race_id, req.cm_id);
 
-        sqlx::query(
+        let inserted = match sqlx::query(
             r#"
             INSERT INTO race_replays (
                 replay_id, account_id, race_kind, race_id, cm_id,
-                r2_key, r2_size_bytes, summary, visibility, redact_trainer, recorded_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'private', FALSE, $9)
+                round_no, race_num, room_id, course_id, random_seed,
+                setup_json, sim_status, r2_key, r2_size_bytes,
+                summary, visibility, redact_trainer, recorded_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'private', FALSE, $16)
+            ON CONFLICT (replay_id) DO NOTHING
             "#,
         )
         .bind(replay_id)
@@ -2479,33 +2785,77 @@ pub async fn ingestRaceReplay(
         .bind(normalized_race_kind)
         .bind(req.race_id)
         .bind(req.cm_id)
+        .bind(round_no)
+        .bind(race_num)
+        .bind(room_id)
+        .bind(course_id)
+        .bind(random_seed)
+        .bind(&setup_json)
+        .bind(sim_status)
         .bind(&r2_key)
         .bind(size)
         .bind(&req.summary)
         .bind(recorded_at)
         .execute(&mut *tx)
-        .await?;
+        .await
+        {
+            Ok(res) => res.rows_affected(),
+            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+                let fallback_key = r2_key.as_deref().ok_or_else(|| {
+                    AppError::ServiceUnavailable(
+                        "Database migration pending for setup-only race replays".into(),
+                    )
+                })?;
+                sqlx::query(
+                    r#"
+                    INSERT INTO race_replays (
+                        replay_id, account_id, race_kind, race_id, cm_id,
+                        r2_key, r2_size_bytes, summary, visibility, redact_trainer, recorded_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'private', FALSE, $9)
+                    ON CONFLICT (replay_id) DO NOTHING
+                    "#,
+                )
+                .bind(replay_id)
+                .bind(&account_id)
+                .bind(normalized_race_kind)
+                .bind(req.race_id)
+                .bind(req.cm_id)
+                .bind(fallback_key)
+                .bind(size)
+                .bind(&req.summary)
+                .bind(recorded_at)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         tx.commit().await?;
-        Ok(())
+        Ok(inserted)
     }
     .await;
 
-    if let Err(err) = db_result {
-        let _ = client.deleteObject(client.replaysBucket(), &r2_key).await;
-        return Err(err);
-    }
+    let inserted = match db_result {
+        Ok(rows) => rows,
+        Err(err) => {
+            if let (Some(client), Some(key)) = (r2, r2_key.as_deref()) {
+                let _ = client.deleteObject(client.replaysBucket(), key).await;
+            }
+            return Err(err);
+        }
+    };
 
     Ok(CompanionIngestResponse {
         status: "ok",
         skipped: false,
         reason: None,
-        inserted: 1,
+        inserted: inserted as i64,
         updated: 0,
         deleted: 0,
         total: 1,
         id: Some(replay_id),
-        r2_key: Some(r2_key),
+        r2_key: if inserted > 0 { r2_key } else { None },
         r2_prefix: None,
         r2_turns_prefix: None,
     })
@@ -3196,28 +3546,29 @@ pub async fn ingestCmCharaStats(
     })
 }
 
+fn normalizeEventType(raw: &str) -> Option<&'static str> {
+    match raw {
+        "training_challenge" => Some("training_challenge"),
+        "team_building" => Some("team_building"),
+        "ultimate_race" => Some("ultimate_race"),
+        "challenge_match" | "masters_challenge" => Some("challenge_match"),
+        "story_event" => Some("story_event"),
+        "collect_raid" => Some("collect_raid"),
+        "factor_research" => Some("factor_research"),
+        "legend_race" => Some("legend_race"),
+        _ => None,
+    }
+}
+
 pub async fn ingestEventRecord(
     db: &PgPool,
     user_id: Uuid,
     requested_account: Option<&str>,
     req: EventRecordIngestRequest,
 ) -> Result<CompanionIngestResponse> {
-    if !matches!(
-        req.event_type.as_str(),
-        "training_challenge"
-            | "team_building"
-            | "ultimate_race"
-            | "challenge_match"
-            | "story_event"
-            | "collect_raid"
-            | "factor_research"
-            | "legend_race"
-    ) {
-        return Err(AppError::BadRequest(format!(
-            "Unsupported event_type '{}'",
-            req.event_type
-        )));
-    }
+    let event_type = normalizeEventType(req.event_type.as_str()).ok_or_else(|| {
+        AppError::BadRequest(format!("Unsupported event_type '{}'", req.event_type))
+    })?;
 
     let region = normalizeRegion(&req.region)?;
     if req.ranking_snapshots.len() > MAX_EVENT_RANKING_SNAPSHOTS_BATCH {
@@ -3269,7 +3620,7 @@ pub async fn ingestEventRecord(
         "#,
     )
     .bind(&account_id)
-    .bind(&req.event_type)
+    .bind(event_type)
     .bind(req.event_id)
     .bind(&region)
     .bind(req.score)
@@ -3301,7 +3652,7 @@ pub async fn ingestEventRecord(
                 "#,
             )
             .bind(&region)
-            .bind(&req.event_type)
+            .bind(event_type)
             .bind(req.event_id)
             .bind(snap.board_key.trim())
             .bind(snap.viewer_id)
@@ -3708,5 +4059,63 @@ mod tests {
             "room_match"
         );
         assert_eq!(normalizeReplayRaceKind("tt", Some(600027), None), "tt");
+    }
+
+    #[test]
+    fn reconcilesCmRoundCountsWithoutTicketOverwrite() {
+        assert_eq!(
+            reconcileCmRoundCounts(Some((14, 6)), 3, 2, (0, 0), true),
+            (14, 6)
+        );
+        assert_eq!(
+            reconcileCmRoundCounts(Some((14, 6)), 0, 0, (15, 7), true),
+            (15, 7)
+        );
+        assert_eq!(
+            reconcileCmRoundCounts(Some((3, 2)), 18, 7, (0, 0), false),
+            (18, 7)
+        );
+    }
+
+    #[test]
+    fn extractsReplayMetaAndStripsScenario() {
+        let req = RaceReplayIngestRequest {
+            replay_id: None,
+            race_kind: "cm".into(),
+            race_id: Some(600027),
+            cm_id: Some(23),
+            round_no: None,
+            race_num: None,
+            room_id: None,
+            course_id: None,
+            random_seed: None,
+            summary: serde_json::json!({ "round_no": 2, "race_num": 5 }),
+            replay_payload: serde_json::json!({
+                "room_info": {
+                    "room_id": 999111,
+                    "random_seed": -42,
+                    "race_course_set": { "id": 10504 },
+                    "race_scenario": "H4sIAAAAAAAA/fake"
+                },
+                "race_horse_data_array": [{ "frame_order": 1, "card_id": 100101 }]
+            }),
+            recorded_at: None,
+        };
+        assert!(hasAnyRaceScenario(&req.replay_payload));
+        assert_eq!(
+            extractReplayMeta(&req),
+            (Some(2), Some(5), Some(999111), Some(10504), Some(-42))
+        );
+        let mut setup = req.replay_payload.clone();
+        stripRaceScenarios(&mut setup);
+        assert!(!hasAnyRaceScenario(&setup));
+        assert_eq!(setup["room_info"]["room_id"], 999111);
+    }
+
+    #[test]
+    fn normalizesMastersChallengeEventType() {
+        assert_eq!(normalizeEventType("masters_challenge"), Some("challenge_match"));
+        assert_eq!(normalizeEventType("challenge_match"), Some("challenge_match"));
+        assert_eq!(normalizeEventType("unknown"), None);
     }
 }

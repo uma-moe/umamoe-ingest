@@ -327,6 +327,24 @@ pub async fn economy(
     .map(Json)
 }
 
+pub async fn playRewards(
+    State(state): State<AppState>,
+    Query(params): Query<CompanionQueryParams>,
+    headers: HeaderMap,
+    authenticated: AuthenticatedUser,
+    body: Bytes,
+) -> Result<Json<CompanionIngestResponse>> {
+    let req: ingest::rewards::RewardRequest = guardAndDeserialize(&state, &headers, &body)?;
+    ingest::rewards::ingestRewards(
+        &state.db,
+        authenticated.user_id,
+        params.account_id.as_deref(),
+        req,
+    )
+    .await
+    .map(Json)
+}
+
 pub async fn batch(
     State(state): State<AppState>,
     Query(params): Query<CompanionQueryParams>,
