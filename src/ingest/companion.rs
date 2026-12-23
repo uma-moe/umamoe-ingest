@@ -10,9 +10,10 @@ use crate::types::companion::{
     AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
     CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest, GachaPullsIngestRequest,
     HeartbeatResponse, InventorySource, LohRankingsIngestRequest, LohResultIngestRequest,
-    ProfileIngestRequest, RaceReplayIngestRequest, RunMode, SupportRosterIngestRequest,
-    SyncCategory, TraineesIngestRequest, TrainingRunIngestRequest, TrainingRunTurnsIngestRequest,
-    TrainingTurnInput, TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_ACHIEVEMENT_META_BYTES,
+    NormalizedFinalStats, ProfileIngestRequest, RaceReplayIngestRequest, RunMode, RunRollupDelta,
+    SupportRosterIngestRequest, SyncCategory, TraineeHintInput, TraineesIngestRequest,
+    TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
+    TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_ACHIEVEMENT_META_BYTES,
     MAX_CM_CHARA_STATS_BATCH, MAX_CM_HISTORY_BYTES, MAX_CM_TEAM_BYTES, MAX_EVENT_DETAILS_BYTES,
     MAX_EVENT_RANKING_PAYLOAD_BYTES, MAX_EVENT_RANKING_SNAPSHOTS_BATCH, MAX_GACHA_PULLS_BATCH,
     MAX_JSONB_DEPTH, MAX_LOH_BORDERS_BATCH, MAX_LOH_CHARA_STATS_BATCH, MAX_LOH_FINAL_INFO_BYTES,
@@ -21,9 +22,473 @@ use crate::types::companion::{
     MAX_LOH_TEAM_MEMBERS_BYTES, MAX_LOH_TRAINED_CHARA_BYTES, MAX_REPLAY_SUMMARY_BYTES,
     MAX_ROSTER_CARDS, MAX_RUN_DECK_BYTES, MAX_RUN_FINAL_STATS_BYTES, MAX_RUN_PARENTS_BYTES,
     MAX_RUN_SPARKS_BYTES, MAX_RUN_SUMMARY_METRICS_BYTES, MAX_TALENT_LEVEL, MAX_TRAINEES,
+    MAX_TRAINEE_HINTS,
 };
 
 const MAX_TURNS_BATCH: usize = 200;
+const MAX_FINAL_SKILLS: usize = 128;
+
+const COMPLETIONIST_TITLES_CTE: &str = r#"
+    WITH completionist_titles (item_id, trainee_id) AS (
+        VALUES
+            (101505, 1001), (101605, 1002), (101705, 1003), (101805, 1004), (101905, 1005),
+            (102005, 1006), (102105, 1007), (102205, 1008), (102305, 1009), (102405, 1010),
+            (102505, 1011), (102605, 1012), (102705, 1013), (102805, 1014), (102905, 1015),
+            (103005, 1017), (103105, 1018), (103205, 1020), (103305, 1024), (103405, 1027),
+            (103505, 1030), (103605, 1032), (103705, 1035), (103805, 1040), (103905, 1041),
+            (104005, 1045), (104105, 1052), (104205, 1056), (104305, 1060), (104405, 1061),
+            (104505, 1026), (104605, 1023), (104705, 1038), (104805, 1050), (104905, 1046),
+            (105005, 1016), (105105, 1058), (105205, 1037), (105305, 1028), (105405, 1019),
+            (105505, 1039), (105605, 1025), (105705, 1048), (105805, 1059), (105905, 1022),
+            (106005, 1021), (106105, 1069), (106205, 1071), (106305, 1033), (106405, 1068),
+            (106505, 1062), (106605, 1067), (106705, 1074), (106805, 1051), (106905, 1072),
+            (107005, 1031), (107105, 1064), (107205, 1034), (107305, 1044), (107405, 1036),
+            (107505, 1053), (107605, 1098), (107705, 1029), (107805, 1042), (107905, 1087),
+            (108005, 1078), (108105, 1049), (108205, 1100), (108305, 1047), (108405, 1099),
+            (108505, 1065), (108605, 1043), (108705, 1057), (108805, 1066), (108905, 1085),
+            (109005, 1083), (109105, 1076), (109205, 1105), (109305, 1106), (109405, 1084),
+            (109505, 1055), (109605, 1104), (109705, 1070), (109805, 1077), (109905, 1093),
+            (110005, 1086), (110105, 1107), (110205, 1088), (110305, 1089), (110405, 1091),
+            (110505, 1054), (110605, 1108), (110705, 1063), (110805, 1080), (110905, 1109),
+            (111005, 1102), (111105, 1082), (111205, 1094), (111305, 1119), (111405, 1120),
+            (111505, 1116), (111605, 1110), (111705, 1121), (111805, 1124), (111905, 1111),
+            (112005, 1117), (112105, 1079), (112205, 1073), (112305, 1115), (112405, 1131),
+            (112505, 1096), (112605, 1127), (112705, 1090), (112805, 1132), (112905, 1133),
+            (113005, 1113), (113105, 1097), (113205, 1081), (113305, 1095), (113405, 1092),
+            (113505, 1114), (113605, 1135), (113705, 1137), (113805, 1103), (113905, 1129),
+            (114005, 1143), (114105, 1130), (114205, 1118), (114305, 1112), (114405, 1136)
+    )
+"#;
+
+pub(crate) fn extractDeckCardIds(deck: &serde_json::Value) -> Vec<i32> {
+    let Some(arr) = deck.as_array() else {
+        return Vec::new();
+    };
+    let mut ids = Vec::with_capacity(arr.len().min(6));
+    for slot in arr.iter().take(6) {
+        let candidate = slot
+            .get("support_card_id")
+            .or_else(|| slot.get("card_id"))
+            .or_else(|| slot.get("id"))
+            .unwrap_or(slot);
+        if let Some(id) = candidate
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0)
+        {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn statField(value: &serde_json::Value) -> Option<i16> {
+    let raw = value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))?;
+    if (0..=32767).contains(&raw) {
+        Some(raw as i16)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extractFinalStats(final_stats: &serde_json::Value) -> NormalizedFinalStats {
+    let speed = final_stats
+        .get("speed")
+        .or_else(|| final_stats.get(0))
+        .and_then(statField);
+    let stamina = final_stats
+        .get("stamina")
+        .or_else(|| final_stats.get(1))
+        .and_then(statField);
+    let power = final_stats
+        .get("power")
+        .or_else(|| final_stats.get(2))
+        .and_then(statField);
+    let guts = final_stats
+        .get("guts")
+        .or_else(|| final_stats.get(3))
+        .and_then(statField);
+    let wit = final_stats
+        .get("wit")
+        .filter(|v| !v.is_null())
+        .or_else(|| final_stats.get("wiz"))
+        .or_else(|| final_stats.get(4))
+        .and_then(statField);
+    let total = match (speed, stamina, power, guts, wit) {
+        (Some(s), Some(st), Some(p), Some(g), Some(w)) => {
+            Some(i32::from(s) + i32::from(st) + i32::from(p) + i32::from(g) + i32::from(w))
+        }
+        _ => None,
+    };
+    NormalizedFinalStats {
+        speed,
+        stamina,
+        power,
+        guts,
+        wit,
+        total,
+    }
+}
+
+fn sparkStarField(sparks: &serde_json::Value, key: &str) -> Option<i16> {
+    let raw = sparks
+        .get(key)?
+        .as_i64()
+        .or_else(|| sparks.get(key)?.as_str()?.parse::<i64>().ok())?;
+    if (1..=3).contains(&raw) {
+        Some(raw as i16)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extractSparkStars(sparks: &serde_json::Value) -> (Option<i16>, Option<i16>) {
+    (
+        sparkStarField(sparks, "blue_stars"),
+        sparkStarField(sparks, "pink_stars"),
+    )
+}
+
+pub(crate) fn extractFinalSkillIds(skills: Option<&serde_json::Value>) -> Option<Vec<i32>> {
+    let arr = skills?.as_array()?;
+    if arr.is_empty() || arr.len() > MAX_FINAL_SKILLS {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(arr.len());
+    for skill in arr {
+        let id = i32::try_from(skill.get("skill_id")?.as_i64()?).ok()?;
+        if id <= 0 || ids.contains(&id) {
+            return None;
+        }
+        ids.push(id);
+    }
+    Some(ids)
+}
+
+fn recordedSupportLb(source: Option<&serde_json::Value>, card_id: i32) -> Option<i16> {
+    let arr = source?.as_array().filter(|a| a.len() <= 6)?;
+    let mut matching = arr.iter().filter(|card| {
+        card.get("support_card_id")
+            .and_then(serde_json::Value::as_i64)
+            == Some(i64::from(card_id))
+    });
+    let card = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let lb = card.get("limit_break_count")?.as_u64()?;
+    (lb <= 4).then_some(lb as i16)
+}
+
+pub(crate) fn extractDeckLimitBreaks(
+    deck: &serde_json::Value,
+    card_id: Option<i32>,
+    scenario_id: i32,
+    summary_metrics: &serde_json::Value,
+    veteran_supports: Option<&serde_json::Value>,
+) -> Option<Vec<i16>> {
+    let slots = deck.as_array().filter(|a| a.len() <= 6)?;
+    if slots.is_empty() {
+        return None;
+    }
+    let captured_supports = summary_metrics
+        .get("career_static")
+        .and_then(|v| v.get("chara_info"))
+        .filter(|info| {
+            card_id.is_some_and(|cid| {
+                info.get("card_id").and_then(serde_json::Value::as_i64) == Some(i64::from(cid))
+            }) && info.get("scenario_id").and_then(serde_json::Value::as_i64)
+                == Some(i64::from(scenario_id))
+        })
+        .and_then(|info| info.get("support_card_array"));
+
+    let slot_ids: Vec<Option<i32>> = slots
+        .iter()
+        .map(|slot| {
+            let candidate = slot
+                .get("support_card_id")
+                .or_else(|| slot.get("card_id"))
+                .or_else(|| slot.get("id"))
+                .unwrap_or(slot);
+            candidate
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|&v| v > 0)
+        })
+        .collect();
+
+    let mut levels = Vec::with_capacity(slots.len());
+    let mut any_known = false;
+    for (idx, slot) in slots.iter().enumerate() {
+        let Some(id) = slot_ids[idx] else {
+            levels.push(-1);
+            continue;
+        };
+        let unique = slot_ids.iter().filter(|&&other| other == Some(id)).count() == 1;
+        let known = if unique {
+            recordedSupportLb(veteran_supports, id)
+                .or_else(|| recordedSupportLb(captured_supports, id))
+        } else {
+            None
+        }
+        .or_else(|| {
+            slot.get("limit_break_count")
+                .or_else(|| slot.get("limit_break"))
+                .or_else(|| slot.get("lb"))
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&lb| lb <= 4)
+                .map(|lb| lb as i16)
+        });
+        if let Some(lb) = known {
+            any_known = true;
+            levels.push(lb);
+        } else {
+            levels.push(-1);
+        }
+    }
+    any_known.then_some(levels)
+}
+
+pub(crate) async fn syncTrainingRunsFromVeterans(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+    trained_chara_ids: &[i64],
+) -> Result<()> {
+    #[derive(sqlx::FromRow)]
+    struct MatchedRunVeteran {
+        run_id: Uuid,
+        card_id: Option<i32>,
+        scenario_id: i32,
+        deck: serde_json::Value,
+        summary_metrics: serde_json::Value,
+        vet_talent_level: Option<i32>,
+        vet_skill_array: serde_json::Value,
+        vet_support_card_list: serde_json::Value,
+    }
+
+    let rows = sqlx::query_as::<_, MatchedRunVeteran>(
+        r#"
+        SELECT r.run_id, r.card_id, r.scenario_id, r.deck, r.summary_metrics,
+               v.talent_level AS vet_talent_level,
+               v.skill_array AS vet_skill_array,
+               v.support_card_list AS vet_support_card_list
+        FROM training_runs r
+        JOIN veteran_characters v
+          ON v.account_id = r.account_id
+         AND v.trained_chara_id = r.trained_chara_id
+         AND r.card_id > 0 AND r.scenario_id > 0
+         AND v.card_id = r.card_id AND v.scenario_id = r.scenario_id
+         AND (r.rank_score IS NULL OR v.rank_score IS NULL OR r.rank_score = v.rank_score)
+        WHERE r.account_id = $1
+          AND r.status = 'completed'
+          AND r.trained_chara_id = ANY($2)
+          AND (r.talent_level IS NULL OR r.final_skill_ids IS NULL OR r.deck_limit_breaks IS NULL)
+        "#,
+    )
+    .bind(account_id)
+    .bind(trained_chara_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for row in rows {
+        let talent = row
+            .vet_talent_level
+            .filter(|v| (1..=5).contains(v))
+            .map(|v| v as i16);
+        let skills = extractFinalSkillIds(Some(&row.vet_skill_array));
+        let lbs = extractDeckLimitBreaks(
+            &row.deck,
+            row.card_id,
+            row.scenario_id,
+            &row.summary_metrics,
+            Some(&row.vet_support_card_list),
+        );
+        sqlx::query(
+            r#"
+            UPDATE training_runs
+            SET talent_level = COALESCE($2, talent_level),
+                final_skill_ids = COALESCE($3, final_skill_ids),
+                deck_limit_breaks = COALESCE($4, deck_limit_breaks)
+            WHERE run_id = $1
+            "#,
+        )
+        .bind(row.run_id)
+        .bind(talent)
+        .bind(skills)
+        .bind(lbs)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn refreshAwardSummary(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+) -> Result<()> {
+    let sql = format!(
+        r#"
+        {COMPLETIONIST_TITLES_CTE}, agg AS (
+            SELECT
+                $1::varchar(255) AS account_id,
+                COUNT(*) FILTER (WHERE a.kind = 'title' AND a.item_id > 0)::int AS title_count,
+                COUNT(*) FILTER (WHERE a.kind = 'trophy' AND a.item_id > 0)::int AS trophy_count,
+                COUNT(*) FILTER (
+                    WHERE a.kind = 'achievement'
+                      AND a.item_id > 0
+                      AND a.meta_json->>'category' = 'mission'
+                      AND CASE
+                          WHEN a.meta_json ? 'completed' THEN a.meta_json->>'completed' = 'true'
+                          ELSE NOT (a.meta_json ? 'progress')
+                      END
+                )::int AS mission_completed_count,
+                COUNT(DISTINCT ct.trainee_id) FILTER (WHERE a.kind = 'title')::int AS completionist_count,
+                COALESCE(
+                    ARRAY_AGG(DISTINCT ct.trainee_id ORDER BY ct.trainee_id) FILTER (WHERE a.kind = 'title' AND ct.trainee_id IS NOT NULL),
+                    '{{}}'
+                ) AS completionist_trainee_ids
+            FROM trainer_achievements a
+            LEFT JOIN completionist_titles ct ON a.kind = 'title' AND ct.item_id = a.item_id
+            WHERE a.account_id = $1
+        )
+        INSERT INTO trainer_award_summary (
+            account_id, title_count, trophy_count, mission_completed_count,
+            completionist_count, completionist_trainee_ids, updated_at
+        )
+        SELECT
+            account_id, title_count, trophy_count, mission_completed_count,
+            completionist_count, completionist_trainee_ids, NOW()
+        FROM agg
+        ON CONFLICT (account_id) DO UPDATE SET
+            title_count = EXCLUDED.title_count,
+            trophy_count = EXCLUDED.trophy_count,
+            mission_completed_count = EXCLUDED.mission_completed_count,
+            completionist_count = EXCLUDED.completionist_count,
+            completionist_trainee_ids = EXCLUDED.completionist_trainee_ids,
+            updated_at = NOW()
+        "#
+    );
+    sqlx::query(&sql)
+        .bind(account_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn refreshCmEventSummary(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+    cm_id: i32,
+) -> Result<()> {
+    if cm_id <= 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO trainer_cm_event_summary (
+            account_id, cm_id, region, league, rounds_count, max_round_no,
+            total_wins, total_losses, final_rank, final_played, full_entry,
+            has_non_negative_rounds, top_card_ids, updated_at
+        )
+        SELECT
+            r.account_id,
+            r.cm_id,
+            (array_agg(r.region ORDER BY r.updated_at DESC) FILTER (WHERE r.region IS NOT NULL))[1] AS region,
+            COALESCE((array_agg(r.league ORDER BY r.round_no DESC))[1], 'graded') AS league,
+            COUNT(*)::smallint AS rounds_count,
+            MAX(r.round_no)::smallint AS max_round_no,
+            COALESCE(SUM(r.wins), 0)::int AS total_wins,
+            COALESCE(SUM(r.losses), 0)::int AS total_losses,
+            (array_agg(r.final_rank ORDER BY r.round_no DESC) FILTER (WHERE r.final_rank > 0))[1] AS final_rank,
+            BOOL_OR(
+                COALESCE(r.final_rank, 0) > 0
+                OR (r.round_no = 3 AND (r.wins, r.losses) IN ((1, 0), (0, 1)))
+            ) AS final_played,
+            (
+                BOOL_AND((r.wins >= 0 AND r.losses >= 0) IS TRUE)
+                AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no = 1), 0) = 40
+                AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no = 2), 0) = 40
+                AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no NOT IN (1, 2)), 0) <= 1
+            ) AS full_entry,
+            BOOL_AND(r.wins >= 0 AND r.losses >= 0) AS has_non_negative_rounds,
+            COALESCE(ARRAY(
+                SELECT c.card_id
+                FROM trainer_cm_chara_stats c
+                WHERE c.account_id = r.account_id AND c.cm_id = r.cm_id AND c.card_id > 0
+                ORDER BY c.win_count DESC, c.trained_chara_id
+                LIMIT 3
+            ), '{}') AS top_card_ids,
+            MAX(r.updated_at) AS updated_at
+        FROM trainer_cm_results r
+        WHERE r.account_id = $1 AND r.cm_id = $2
+        GROUP BY r.account_id, r.cm_id
+        ON CONFLICT (account_id, cm_id) DO UPDATE SET
+            region = COALESCE(EXCLUDED.region, trainer_cm_event_summary.region),
+            league = EXCLUDED.league,
+            rounds_count = EXCLUDED.rounds_count,
+            max_round_no = EXCLUDED.max_round_no,
+            total_wins = EXCLUDED.total_wins,
+            total_losses = EXCLUDED.total_losses,
+            final_rank = EXCLUDED.final_rank,
+            final_played = EXCLUDED.final_played,
+            full_entry = EXCLUDED.full_entry,
+            has_non_negative_rounds = EXCLUDED.has_non_negative_rounds,
+            top_card_ids = EXCLUDED.top_card_ids,
+            updated_at = EXCLUDED.updated_at
+        "#,
+    )
+    .bind(account_id)
+    .bind(cm_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn refreshLohTeamSummary(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+    heroes_id: i32,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        WITH loh_team AS (
+            SELECT
+                SUM(c.rank_count_1)::bigint AS wins,
+                (SUM(c.rank_count_1::bigint + c.rank_count_2 + c.rank_count_3 + c.rank_count_unplaced) / 3)::bigint
+                    - SUM(c.rank_count_1)::bigint AS losses
+            FROM trainer_loh_chara_stats c
+            WHERE c.account_id = $1 AND c.heroes_id = $2
+            HAVING COUNT(*) FILTER (WHERE (c.rank_count_1::bigint + c.rank_count_2 + c.rank_count_3 + c.rank_count_unplaced) > 0) >= 3
+               AND MIN(LEAST(c.rank_count_1, c.rank_count_2, c.rank_count_3, c.rank_count_unplaced)) >= 0
+               AND SUM(c.rank_count_1::bigint + c.rank_count_2 + c.rank_count_3 + c.rank_count_unplaced) % 3 = 0
+               AND MAX(c.rank_count_1::bigint + c.rank_count_2 + c.rank_count_3 + c.rank_count_unplaced)
+                   <= SUM(c.rank_count_1::bigint + c.rank_count_2 + c.rank_count_3 + c.rank_count_unplaced) / 3
+               AND GREATEST(SUM(c.rank_count_1), SUM(c.rank_count_2), SUM(c.rank_count_3))
+                   <= SUM(c.rank_count_1::bigint + c.rank_count_2 + c.rank_count_3 + c.rank_count_unplaced) / 3
+        )
+        UPDATE trainer_loh_results r
+        SET team_wins = (SELECT wins FROM loh_team),
+            team_losses = (SELECT losses FROM loh_team),
+            top_card_ids = COALESCE(ARRAY(
+                SELECT c.card_id
+                FROM trainer_loh_chara_stats c
+                WHERE c.account_id = $1 AND c.heroes_id = $2 AND c.card_id > 0
+                ORDER BY c.rank_count_1 DESC, c.trained_chara_id
+                LIMIT 3
+            ), '{}')
+        WHERE r.account_id = $1 AND r.heroes_id = $2
+        "#,
+    )
+    .bind(account_id)
+    .bind(heroes_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
 
 const COMPACT_TRAINED_CHARA_KEYS: &[&str] = &[
     "trained_chara_id",
@@ -431,6 +896,32 @@ pub async fn ingestSupportRoster(
     })
 }
 
+fn validateTraineeHints(card_id: i32, hints: &[TraineeHintInput]) -> Result<()> {
+    if hints.len() > MAX_TRAINEE_HINTS {
+        return Err(AppError::BadRequest(format!(
+            "Too many hint levels for card_id {card_id}"
+        )));
+    }
+
+    let mut seen = HashSet::with_capacity(hints.len());
+    for hint in hints {
+        if hint.skill_id <= 0 || !(0..=5).contains(&hint.level) {
+            return Err(AppError::BadRequest(format!(
+                "Invalid skill or hint level for card_id {card_id}"
+            )));
+        }
+
+        if !seen.insert(hint.skill_id) {
+            return Err(AppError::BadRequest(format!(
+                "Duplicate skill_id {} for card_id {card_id}",
+                hint.skill_id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn validateTraineesRequest(req: &TraineesIngestRequest) -> Result<()> {
     if req.trainees.is_empty() {
         return Err(AppError::BadRequest(
@@ -456,6 +947,18 @@ pub(crate) fn validateTraineesRequest(req: &TraineesIngestRequest) -> Result<()>
                 trainee.talent_level, trainee.card_id
             )));
         }
+
+        if let Some(rarity) = trainee.rarity.filter(|stars| !(1..=5).contains(stars)) {
+            return Err(AppError::BadRequest(format!(
+                "Invalid rarity {rarity} for card_id {}",
+                trainee.card_id
+            )));
+        }
+
+        if let Some(hints) = &trainee.hint_levels {
+            validateTraineeHints(trainee.card_id, hints)?;
+        }
+
         if !seen.insert(trainee.card_id) {
             return Err(AppError::BadRequest(format!(
                 "Duplicate card_id {} in upload",
@@ -480,27 +983,32 @@ pub async fn ingestTrainees(
         return Ok(skippedResponse("trainees"));
     }
 
-    let card_ids: Vec<i32> = req.trainees.iter().map(|t| t.card_id).collect();
-    let talent_levels: Vec<i16> = req.trainees.iter().map(|t| t.talent_level).collect();
-
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
+    // Older clients omit upgrades. An explicit empty hint list is a confirmed observation.
     let res = sqlx::query(
         r#"
-        INSERT INTO trainer_trainees (account_id, region, card_id, talent_level, updated_at)
-        SELECT $1, $4, trainee.card_id, trainee.talent_level, NOW()
-        FROM UNNEST($2::int4[], $3::int2[]) AS trainee(card_id, talent_level)
+        INSERT INTO trainer_trainees AS saved (
+            account_id, region, card_id, talent_level, rarity, hint_levels, updated_at
+        )
+        SELECT $1, $2, card_id, talent_level, rarity, hint_levels, NOW()
+        FROM jsonb_to_recordset($3::jsonb) AS trainee(
+            card_id int, talent_level smallint, rarity smallint, hint_levels jsonb
+        )
         ON CONFLICT (account_id, region, card_id) DO UPDATE SET
             talent_level = EXCLUDED.talent_level,
+            rarity = COALESCE(EXCLUDED.rarity, saved.rarity),
+            hint_levels = COALESCE(EXCLUDED.hint_levels, saved.hint_levels),
             updated_at = NOW()
-        WHERE trainer_trainees.talent_level IS DISTINCT FROM EXCLUDED.talent_level
+        WHERE saved.talent_level IS DISTINCT FROM EXCLUDED.talent_level
+           OR (EXCLUDED.rarity IS NOT NULL AND saved.rarity IS DISTINCT FROM EXCLUDED.rarity)
+           OR (EXCLUDED.hint_levels IS NOT NULL AND saved.hint_levels IS DISTINCT FROM EXCLUDED.hint_levels)
         "#,
     )
     .bind(&account_id)
-    .bind(&card_ids)
-    .bind(&talent_levels)
     .bind(&region)
+    .bind(sqlx::types::Json(&req.trainees))
     .execute(&mut *tx)
     .await?;
     let upserted = res.rows_affected() as i64;
@@ -557,6 +1065,10 @@ pub async fn ingestCmResult(
     if req.league.trim().is_empty() || req.league.len() > 32 {
         return Err(AppError::BadRequest("Invalid CM league".into()));
     }
+    let region = match req.region.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(normalizeRegion(raw)?),
+        _ => None,
+    };
     validateJsonbSize("team_json", &req.team_json, MAX_CM_TEAM_BYTES)?;
 
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
@@ -571,29 +1083,32 @@ pub async fn ingestCmResult(
     let res = sqlx::query(
         r#"
         INSERT INTO trainer_cm_results (
-            account_id, cm_id, round_no, league, group_id,
+            account_id, cm_id, round_no, region, league, group_id,
             wins, losses, final_rank, team_json, recorded_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
         ON CONFLICT (account_id, cm_id, round_no) DO UPDATE SET
+            region = COALESCE(EXCLUDED.region, trainer_cm_results.region),
             league = EXCLUDED.league,
-            group_id = EXCLUDED.group_id,
+            group_id = COALESCE(EXCLUDED.group_id, trainer_cm_results.group_id),
             wins = EXCLUDED.wins,
             losses = EXCLUDED.losses,
-            final_rank = EXCLUDED.final_rank,
+            final_rank = COALESCE(EXCLUDED.final_rank, trainer_cm_results.final_rank),
             team_json = EXCLUDED.team_json,
             recorded_at = EXCLUDED.recorded_at,
             updated_at = NOW()
-        WHERE trainer_cm_results.league IS DISTINCT FROM EXCLUDED.league
-           OR trainer_cm_results.group_id IS DISTINCT FROM EXCLUDED.group_id
+        WHERE (EXCLUDED.region IS NOT NULL AND trainer_cm_results.region IS DISTINCT FROM EXCLUDED.region)
+           OR trainer_cm_results.league IS DISTINCT FROM EXCLUDED.league
+           OR (EXCLUDED.group_id IS NOT NULL AND trainer_cm_results.group_id IS DISTINCT FROM EXCLUDED.group_id)
            OR trainer_cm_results.wins IS DISTINCT FROM EXCLUDED.wins
            OR trainer_cm_results.losses IS DISTINCT FROM EXCLUDED.losses
-           OR trainer_cm_results.final_rank IS DISTINCT FROM EXCLUDED.final_rank
+           OR (EXCLUDED.final_rank IS NOT NULL AND trainer_cm_results.final_rank IS DISTINCT FROM EXCLUDED.final_rank)
            OR trainer_cm_results.team_json IS DISTINCT FROM EXCLUDED.team_json
         "#,
     )
     .bind(&account_id)
     .bind(req.cm_id)
     .bind(req.round_no)
+    .bind(&region)
     .bind(req.league.trim())
     .bind(req.group_id)
     .bind(req.wins)
@@ -604,8 +1119,44 @@ pub async fn ingestCmResult(
     .execute(&mut *tx)
     .await?;
 
-    tx.commit().await?;
     let changed = res.rows_affected() as i64;
+    refreshCmEventSummary(&mut tx, &account_id, req.cm_id).await?;
+
+    if let Some(races) = req.team_json.get("races").and_then(serde_json::Value::as_array) {
+        let mood_race_nums: Vec<i16> = races
+            .iter()
+            .filter(|race| {
+                race.pointer("/runners/0/speed").is_some()
+                    || race.pointer("/race_horse_data_array/0/speed").is_some()
+            })
+            .filter_map(|race| {
+                race.get("race_num")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(|n| i16::try_from(n).ok())
+            })
+            .collect();
+        if !mood_race_nums.is_empty() {
+            sqlx::query(
+                r#"
+                UPDATE trainer_cm_win_rates
+                SET has_mood_draw_source = TRUE
+                WHERE account_id = $1
+                  AND cm_id = $2
+                  AND round_no = $3
+                  AND race_num = ANY($4)
+                  AND has_mood_draw_source = FALSE
+                "#,
+            )
+            .bind(&account_id)
+            .bind(req.cm_id)
+            .bind(req.round_no)
+            .bind(&mood_race_nums)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
 
     Ok(CompanionIngestResponse {
         status: "ok",
@@ -716,6 +1267,9 @@ pub async fn ingestAchievements(
     .execute(&mut *tx)
     .await?;
     let changed = res.rows_affected() as i64;
+    if changed > 0 {
+        refreshAwardSummary(&mut tx, &account_id).await?;
+    }
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM trainer_achievements WHERE account_id = $1",
@@ -796,22 +1350,55 @@ pub async fn ingestGachaPulls(
     let mut tx = db.begin().await?;
     lockAccountIngest(&mut tx, &account_id).await?;
 
-    let res = sqlx::query(
+    let inserted: i64 = sqlx::query_scalar(
         r#"
-        INSERT INTO trainer_gacha_pulls (
-            account_id, pull_uid, banner_id, gacha_type, rarity, item_id,
-            is_pickup, is_free, pity_count, pulled_at
+        WITH inserted AS (
+            INSERT INTO trainer_gacha_pulls (
+                account_id, pull_uid, banner_id, gacha_type, rarity, item_id,
+                is_pickup, is_free, pity_count, pulled_at
+            )
+            SELECT $1, pull_uid, banner_id, gacha_type, rarity, item_id,
+                   is_pickup, is_free, pity_count, pulled_at
+            FROM UNNEST(
+                $2::text[], $3::int4[], $4::text[], $5::int2[], $6::int4[],
+                $7::bool[], $8::bool[], $9::int4[], $10::timestamptz[]
+            ) AS t(
+                pull_uid, banner_id, gacha_type, rarity, item_id,
+                is_pickup, is_free, pity_count, pulled_at
+            )
+            ON CONFLICT (account_id, pull_uid) DO NOTHING
+            RETURNING banner_id, gacha_type, rarity, is_pickup, is_free, pulled_at
+        ), summary_upsert AS (
+            INSERT INTO trainer_gacha_banner_summary (
+                account_id, banner_id, gacha_type,
+                total_pulls, rarity_3_pulls, rarity_2_pulls, rarity_1_pulls,
+                pickup_pulls, free_pulls, last_pulled_at, updated_at
+            )
+            SELECT
+                $1,
+                banner_id,
+                gacha_type,
+                COUNT(*)::int,
+                COUNT(*) FILTER (WHERE rarity = 3)::int,
+                COUNT(*) FILTER (WHERE rarity = 2)::int,
+                COUNT(*) FILTER (WHERE rarity = 1)::int,
+                COUNT(*) FILTER (WHERE is_pickup)::int,
+                COUNT(*) FILTER (WHERE is_free)::int,
+                MAX(pulled_at),
+                NOW()
+            FROM inserted
+            GROUP BY banner_id, gacha_type
+            ON CONFLICT (account_id, banner_id, gacha_type) DO UPDATE SET
+                total_pulls = trainer_gacha_banner_summary.total_pulls + EXCLUDED.total_pulls,
+                rarity_3_pulls = trainer_gacha_banner_summary.rarity_3_pulls + EXCLUDED.rarity_3_pulls,
+                rarity_2_pulls = trainer_gacha_banner_summary.rarity_2_pulls + EXCLUDED.rarity_2_pulls,
+                rarity_1_pulls = trainer_gacha_banner_summary.rarity_1_pulls + EXCLUDED.rarity_1_pulls,
+                pickup_pulls = trainer_gacha_banner_summary.pickup_pulls + EXCLUDED.pickup_pulls,
+                free_pulls = trainer_gacha_banner_summary.free_pulls + EXCLUDED.free_pulls,
+                last_pulled_at = GREATEST(trainer_gacha_banner_summary.last_pulled_at, EXCLUDED.last_pulled_at),
+                updated_at = NOW()
         )
-        SELECT $1, pull_uid, banner_id, gacha_type, rarity, item_id,
-               is_pickup, is_free, pity_count, pulled_at
-        FROM UNNEST(
-            $2::text[], $3::int4[], $4::text[], $5::int2[], $6::int4[],
-            $7::bool[], $8::bool[], $9::int4[], $10::timestamptz[]
-        ) AS t(
-            pull_uid, banner_id, gacha_type, rarity, item_id,
-            is_pickup, is_free, pity_count, pulled_at
-        )
-        ON CONFLICT (account_id, pull_uid) DO NOTHING
+        SELECT COUNT(*)::bigint FROM inserted
         "#,
     )
     .bind(&account_id)
@@ -824,12 +1411,11 @@ pub async fn ingestGachaPulls(
     .bind(&is_frees)
     .bind(&pity_counts)
     .bind(&pulled_ats)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    let inserted = res.rows_affected() as i64;
 
     let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM trainer_gacha_pulls WHERE account_id = $1",
+        "SELECT COALESCE(SUM(total_pulls), 0)::bigint FROM trainer_gacha_banner_summary WHERE account_id = $1",
     )
     .bind(&account_id)
     .fetch_one(&mut *tx)
@@ -1020,17 +1606,16 @@ async fn fetchExistingRunState(
 async fn incrementRunRollup(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account_id: &str,
-    scenario_id: i32,
-    run_mode_str: &str,
-    rank_score: Option<i64>,
-    luck_score: Option<f64>,
-    sparks_3star_count: i64,
-    completed_at: DateTime<Utc>,
+    delta: RunRollupDelta<'_>,
 ) -> Result<()> {
-    let rank_val = rank_score.unwrap_or(0).max(0);
-    let luck_add = luck_score.unwrap_or(0.0);
-    let luck_inc = if luck_score.is_some() { 1i64 } else { 0i64 };
-    let sparks_3star = sparks_3star_count.max(0);
+    let rank_val = delta.rank_score.unwrap_or(0).max(0);
+    let luck_add = delta.luck_score.unwrap_or(0.0);
+    let luck_inc = if delta.luck_score.is_some() { 1i64 } else { 0i64 };
+    let sparks_3star = delta.sparks_3star_count.max(0);
+    let blue_3star = i64::from(delta.blue_stars == Some(3));
+    let blue_recorded = i64::from(delta.blue_stars.is_some());
+    let pink_3star = i64::from(delta.pink_stars == Some(3));
+    let pink_recorded = i64::from(delta.pink_stars.is_some());
 
     sqlx::query(
         r#"
@@ -1055,13 +1640,57 @@ async fn incrementRunRollup(
         "#,
     )
     .bind(account_id)
-    .bind(scenario_id)
-    .bind(run_mode_str)
+    .bind(delta.scenario_id)
+    .bind(delta.run_mode)
     .bind(rank_val)
     .bind(sparks_3star)
     .bind(luck_add)
     .bind(luck_inc)
-    .bind(completed_at)
+    .bind(delta.completed_at)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO trainer_run_region_rollup (
+            account_id, region, scenario_id, run_mode, run_count, best_rank_score,
+            rank_score_sum, total_sparks_3star, luck_score_sum, luck_score_count,
+            blue_3star_count, blue_recorded_count, pink_3star_count, pink_recorded_count,
+            last_run_at, updated_at
+        ) VALUES (
+            $1, $2, $3, $4, 1, $5,
+            $5, $6, $7, $8,
+            $9, $10, $11, $12,
+            $13, NOW()
+        )
+        ON CONFLICT (account_id, region, scenario_id, run_mode) DO UPDATE SET
+            run_count = trainer_run_region_rollup.run_count + 1,
+            best_rank_score = GREATEST(trainer_run_region_rollup.best_rank_score, EXCLUDED.best_rank_score),
+            rank_score_sum = trainer_run_region_rollup.rank_score_sum + EXCLUDED.rank_score_sum,
+            total_sparks_3star = trainer_run_region_rollup.total_sparks_3star + EXCLUDED.total_sparks_3star,
+            luck_score_sum = trainer_run_region_rollup.luck_score_sum + EXCLUDED.luck_score_sum,
+            luck_score_count = trainer_run_region_rollup.luck_score_count + EXCLUDED.luck_score_count,
+            blue_3star_count = trainer_run_region_rollup.blue_3star_count + EXCLUDED.blue_3star_count,
+            blue_recorded_count = trainer_run_region_rollup.blue_recorded_count + EXCLUDED.blue_recorded_count,
+            pink_3star_count = trainer_run_region_rollup.pink_3star_count + EXCLUDED.pink_3star_count,
+            pink_recorded_count = trainer_run_region_rollup.pink_recorded_count + EXCLUDED.pink_recorded_count,
+            last_run_at = GREATEST(trainer_run_region_rollup.last_run_at, EXCLUDED.last_run_at),
+            updated_at = NOW()
+        "#,
+    )
+    .bind(account_id)
+    .bind(delta.region)
+    .bind(delta.scenario_id)
+    .bind(delta.run_mode)
+    .bind(rank_val)
+    .bind(sparks_3star)
+    .bind(luck_add)
+    .bind(luck_inc)
+    .bind(blue_3star)
+    .bind(blue_recorded)
+    .bind(pink_3star)
+    .bind(pink_recorded)
+    .bind(delta.completed_at)
     .execute(&mut **tx)
     .await?;
 
@@ -1202,6 +1831,9 @@ pub async fn ingestTrainingRunTurns(
         MAX_RUN_SUMMARY_METRICS_BYTES,
     )?;
 
+    let deck_card_ids = extractDeckCardIds(&deck);
+    let stats = extractFinalStats(&final_stats);
+
     let db_result: Result<()> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
@@ -1212,14 +1844,18 @@ pub async fn ingestTrainingRunTurns(
                 run_id, account_id, card_id, scenario_id, region,
                 run_mode, status, has_turn_log, turn_count, last_turn,
                 r2_key, r2_prefix, r2_turns_prefix, r2_size_bytes,
-                final_stats, deck, summary_metrics,
+                final_stats, deck, deck_card_ids,
+                speed, stamina, power, guts, wit, total_stats,
+                summary_metrics,
                 visibility, share_scope, redact_trainer, rollup_counted, started_at
             ) VALUES (
                 $1, $2, $3, $4, $5,
                 'manual', 'in_progress', TRUE, $6, $7,
                 $8, $9, $10, $11,
                 $12, $13, $14,
-                'private', 'summary_only', FALSE, FALSE, $15
+                $15, $16, $17, $18, $19, $20,
+                $21,
+                'private', 'summary_only', FALSE, FALSE, $22
             )
             ON CONFLICT (run_id) DO UPDATE SET
                 card_id = COALESCE(EXCLUDED.card_id, training_runs.card_id),
@@ -1243,6 +1879,16 @@ pub async fn ingestTrainingRunTurns(
                     WHEN jsonb_array_length(EXCLUDED.deck) > 0 THEN EXCLUDED.deck
                     ELSE training_runs.deck
                 END,
+                deck_card_ids = CASE
+                    WHEN cardinality(EXCLUDED.deck_card_ids) > 0 THEN EXCLUDED.deck_card_ids
+                    ELSE training_runs.deck_card_ids
+                END,
+                speed = COALESCE(EXCLUDED.speed, training_runs.speed),
+                stamina = COALESCE(EXCLUDED.stamina, training_runs.stamina),
+                power = COALESCE(EXCLUDED.power, training_runs.power),
+                guts = COALESCE(EXCLUDED.guts, training_runs.guts),
+                wit = COALESCE(EXCLUDED.wit, training_runs.wit),
+                total_stats = COALESCE(EXCLUDED.total_stats, training_runs.total_stats),
                 summary_metrics = CASE
                     WHEN EXCLUDED.summary_metrics <> '{}'::jsonb THEN EXCLUDED.summary_metrics
                     ELSE training_runs.summary_metrics
@@ -1263,6 +1909,13 @@ pub async fn ingestTrainingRunTurns(
         .bind(batch_bytes)
         .bind(&final_stats)
         .bind(&deck)
+        .bind(&deck_card_ids)
+        .bind(stats.speed)
+        .bind(stats.stamina)
+        .bind(stats.power)
+        .bind(stats.guts)
+        .bind(stats.wit)
+        .bind(stats.total)
         .bind(&summary_metrics)
         .bind(started_at)
         .execute(&mut *tx)
@@ -1519,10 +2172,67 @@ pub async fn ingestTrainingRun(
     let should_count_rollup = !was_counted && status == "completed";
     let next_rollup_counted = was_counted || should_count_rollup;
     let is_new_row = existing.is_none();
+    let deck_card_ids = extractDeckCardIds(&req.deck);
+    let stats = extractFinalStats(&req.final_stats);
+    let (blue_stars, pink_stars) = extractSparkStars(&req.sparks);
+    let compaction_due = (req.run_mode == RunMode::Manual
+        && status == "completed"
+        && has_turn_log)
+        .then_some(now);
 
     let db_result: Result<()> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
+
+        let (mut talent_level, mut final_skill_ids, mut deck_limit_breaks) = (
+            None::<i16>,
+            None::<Vec<i32>>,
+            extractDeckLimitBreaks(&req.deck, req.card_id, req.scenario_id, &req.summary_metrics, None),
+        );
+        if status == "completed" {
+            if let (Some(tcid), Some(cid)) = (
+                req.trained_chara_id.filter(|&id| id > 0),
+                req.card_id.filter(|&id| id > 0),
+            ) {
+                #[derive(sqlx::FromRow)]
+                struct VetBuild {
+                    talent_level: Option<i32>,
+                    skill_array: serde_json::Value,
+                    support_card_list: serde_json::Value,
+                }
+                if let Some(vet) = sqlx::query_as::<_, VetBuild>(
+                    r#"
+                    SELECT talent_level, skill_array, support_card_list
+                    FROM veteran_characters
+                    WHERE account_id = $1 AND trained_chara_id = $2
+                      AND card_id = $3 AND scenario_id = $4
+                      AND ($5::bigint IS NULL OR rank_score IS NULL OR rank_score = $5)
+                    "#,
+                )
+                .bind(&account_id)
+                .bind(tcid)
+                .bind(cid)
+                .bind(req.scenario_id)
+                .bind(req.rank_score)
+                .fetch_optional(&mut *tx)
+                .await?
+                {
+                    talent_level = vet
+                        .talent_level
+                        .filter(|v| (1..=5).contains(v))
+                        .map(|v| v as i16);
+                    final_skill_ids = extractFinalSkillIds(Some(&vet.skill_array));
+                    deck_limit_breaks = extractDeckLimitBreaks(
+                        &req.deck,
+                        req.card_id,
+                        req.scenario_id,
+                        &req.summary_metrics,
+                        Some(&vet.support_card_list),
+                    )
+                    .or(deck_limit_breaks);
+                }
+            }
+        }
 
         sqlx::query(
             r#"
@@ -1530,14 +2240,20 @@ pub async fn ingestTrainingRun(
                 run_id, account_id, trained_chara_id, card_id, scenario_id, region,
                 run_mode, status, has_turn_log, turn_count, last_turn,
                 r2_key, r2_prefix, r2_turns_prefix, r2_size_bytes,
-                rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
+                rank_score, luck_score, final_stats, deck, deck_card_ids, deck_limit_breaks,
+                speed, stamina, power, guts, wit, total_stats,
+                blue_stars, pink_stars, talent_level, final_skill_ids,
+                parents, sparks, summary_metrics, compaction_due,
                 visibility, share_scope, redact_trainer, rollup_counted, started_at, completed_at
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10, $11,
                 $12, $13, $14, $15,
-                $16, $17, $18, $19, $20, $21, $22,
-                'private', 'summary_only', FALSE, $23, $24, $25
+                $16, $17, $18, $19, $20, $21,
+                $22, $23, $24, $25, $26, $27,
+                $28, $29, $30, $31,
+                $32, $33, $34, $35,
+                'private', 'summary_only', FALSE, $36, $37, $38
             )
             ON CONFLICT (run_id) DO UPDATE SET
                 trained_chara_id = COALESCE(EXCLUDED.trained_chara_id, training_runs.trained_chara_id),
@@ -1561,6 +2277,21 @@ pub async fn ingestTrainingRun(
                     WHEN jsonb_array_length(EXCLUDED.deck) > 0 THEN EXCLUDED.deck
                     ELSE training_runs.deck
                 END,
+                deck_card_ids = CASE
+                    WHEN cardinality(EXCLUDED.deck_card_ids) > 0 THEN EXCLUDED.deck_card_ids
+                    ELSE training_runs.deck_card_ids
+                END,
+                deck_limit_breaks = COALESCE(EXCLUDED.deck_limit_breaks, training_runs.deck_limit_breaks),
+                speed = COALESCE(EXCLUDED.speed, training_runs.speed),
+                stamina = COALESCE(EXCLUDED.stamina, training_runs.stamina),
+                power = COALESCE(EXCLUDED.power, training_runs.power),
+                guts = COALESCE(EXCLUDED.guts, training_runs.guts),
+                wit = COALESCE(EXCLUDED.wit, training_runs.wit),
+                total_stats = COALESCE(EXCLUDED.total_stats, training_runs.total_stats),
+                blue_stars = COALESCE(EXCLUDED.blue_stars, training_runs.blue_stars),
+                pink_stars = COALESCE(EXCLUDED.pink_stars, training_runs.pink_stars),
+                talent_level = COALESCE(EXCLUDED.talent_level, training_runs.talent_level),
+                final_skill_ids = COALESCE(EXCLUDED.final_skill_ids, training_runs.final_skill_ids),
                 parents = CASE
                     WHEN jsonb_array_length(EXCLUDED.parents) > 0 THEN EXCLUDED.parents
                     ELSE training_runs.parents
@@ -1573,6 +2304,7 @@ pub async fn ingestTrainingRun(
                     WHEN EXCLUDED.summary_metrics <> '{}'::jsonb THEN EXCLUDED.summary_metrics
                     ELSE training_runs.summary_metrics
                 END,
+                compaction_due = COALESCE(EXCLUDED.compaction_due, training_runs.compaction_due),
                 rollup_counted = training_runs.rollup_counted OR EXCLUDED.rollup_counted,
                 started_at = COALESCE(training_runs.started_at, EXCLUDED.started_at),
                 completed_at = EXCLUDED.completed_at,
@@ -1598,9 +2330,22 @@ pub async fn ingestTrainingRun(
         .bind(req.luck_score)
         .bind(&req.final_stats)
         .bind(&req.deck)
+        .bind(&deck_card_ids)
+        .bind(&deck_limit_breaks)
+        .bind(stats.speed)
+        .bind(stats.stamina)
+        .bind(stats.power)
+        .bind(stats.guts)
+        .bind(stats.wit)
+        .bind(stats.total)
+        .bind(blue_stars)
+        .bind(pink_stars)
+        .bind(talent_level)
+        .bind(&final_skill_ids)
         .bind(&req.parents)
         .bind(&req.sparks)
         .bind(&req.summary_metrics)
+        .bind(compaction_due)
         .bind(next_rollup_counted)
         .bind(req.started_at)
         .bind(completed_at)
@@ -1611,12 +2356,17 @@ pub async fn ingestTrainingRun(
             incrementRunRollup(
                 &mut tx,
                 &account_id,
-                req.scenario_id,
-                req_mode_str,
-                req.rank_score,
-                req.luck_score,
-                req.sparks_3star_count,
-                completed_at,
+                RunRollupDelta {
+                    region: &region,
+                    scenario_id: req.scenario_id,
+                    run_mode: req_mode_str,
+                    rank_score: req.rank_score,
+                    luck_score: req.luck_score,
+                    sparks_3star_count: req.sparks_3star_count,
+                    blue_stars,
+                    pink_stars,
+                    completed_at,
+                },
             )
             .await?;
         }
@@ -1767,6 +2517,7 @@ pub async fn getHeartbeat(
         sync_loh_results: bool,
         sync_events: bool,
         sync_trainees: bool,
+        sync_economy: bool,
         allow_anon_aggregates: bool,
         updated_at: chrono::DateTime<Utc>,
     }
@@ -1775,7 +2526,8 @@ pub async fn getHeartbeat(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, sync_trainees, sync_economy,
+               allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,
@@ -1797,6 +2549,7 @@ pub async fn getHeartbeat(
             sync_loh_results: r.sync_loh_results,
             sync_events: r.sync_events,
             sync_trainees: r.sync_trainees,
+            sync_economy: r.sync_economy,
             allow_anon_aggregates: r.allow_anon_aggregates,
             updated_at: r.updated_at,
         },
@@ -1812,6 +2565,7 @@ pub async fn getHeartbeat(
             sync_loh_results: true,
             sync_events: true,
             sync_trainees: true,
+            sync_economy: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         },
@@ -2070,6 +2824,10 @@ pub async fn ingestLohResult(
         .execute(&mut *tx)
         .await?;
         written += res.rows_affected() as i64;
+    }
+
+    if !prepared_charas.is_empty() {
+        refreshLohTeamSummary(&mut tx, &account_id, req.heroes_id).await?;
     }
 
     tx.commit().await?;
@@ -2353,6 +3111,7 @@ pub async fn ingestCmCharaStats(
         validateJsonbSize("history_json", &stat.history_json, MAX_CM_HISTORY_BYTES)?;
     }
 
+    let region = normalizeRegion(&req.region)?;
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::CmResults).await? {
         return Ok(skippedResponse("cm_results"));
@@ -2366,10 +3125,11 @@ pub async fn ingestCmCharaStats(
         let res = sqlx::query(
             r#"
             INSERT INTO trainer_cm_chara_stats (
-                account_id, cm_id, trained_chara_id, card_id,
+                account_id, cm_id, region, trained_chara_id, card_id,
                 race_count, win_count, second_count, third_count, history_json, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
             ON CONFLICT (account_id, cm_id, trained_chara_id) DO UPDATE SET
+                region = EXCLUDED.region,
                 card_id = COALESCE(EXCLUDED.card_id, trainer_cm_chara_stats.card_id),
                 race_count = EXCLUDED.race_count,
                 win_count = EXCLUDED.win_count,
@@ -2377,7 +3137,8 @@ pub async fn ingestCmCharaStats(
                 third_count = EXCLUDED.third_count,
                 history_json = EXCLUDED.history_json,
                 updated_at = NOW()
-            WHERE trainer_cm_chara_stats.card_id IS DISTINCT FROM COALESCE(EXCLUDED.card_id, trainer_cm_chara_stats.card_id)
+            WHERE trainer_cm_chara_stats.region IS DISTINCT FROM EXCLUDED.region
+               OR trainer_cm_chara_stats.card_id IS DISTINCT FROM COALESCE(EXCLUDED.card_id, trainer_cm_chara_stats.card_id)
                OR trainer_cm_chara_stats.race_count IS DISTINCT FROM EXCLUDED.race_count
                OR trainer_cm_chara_stats.win_count IS DISTINCT FROM EXCLUDED.win_count
                OR trainer_cm_chara_stats.second_count IS DISTINCT FROM EXCLUDED.second_count
@@ -2387,6 +3148,7 @@ pub async fn ingestCmCharaStats(
         )
         .bind(&account_id)
         .bind(req.cm_id)
+        .bind(&region)
         .bind(stat.trained_chara_id)
         .bind(stat.card_id)
         .bind(stat.race_count)
@@ -2397,6 +3159,10 @@ pub async fn ingestCmCharaStats(
         .execute(&mut *tx)
         .await?;
         changed += res.rows_affected() as i64;
+    }
+
+    if changed > 0 {
+        refreshCmEventSummary(&mut tx, &account_id, req.cm_id).await?;
     }
 
     tx.commit().await?;
@@ -2469,17 +3235,19 @@ pub async fn ingestEventRecord(
     let rec_res = sqlx::query(
         r#"
         INSERT INTO trainer_event_records (
-            account_id, event_type, event_id, score, rank,
+            account_id, event_type, event_id, region, score, rank,
             win_count, clear_count, details_json, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
         ON CONFLICT (account_id, event_type, event_id) DO UPDATE SET
+            region = EXCLUDED.region,
             score = COALESCE(EXCLUDED.score, trainer_event_records.score),
             rank = COALESCE(EXCLUDED.rank, trainer_event_records.rank),
             win_count = COALESCE(EXCLUDED.win_count, trainer_event_records.win_count),
             clear_count = COALESCE(EXCLUDED.clear_count, trainer_event_records.clear_count),
             details_json = EXCLUDED.details_json,
             updated_at = NOW()
-        WHERE trainer_event_records.score IS DISTINCT FROM COALESCE(EXCLUDED.score, trainer_event_records.score)
+        WHERE trainer_event_records.region IS DISTINCT FROM EXCLUDED.region
+           OR trainer_event_records.score IS DISTINCT FROM COALESCE(EXCLUDED.score, trainer_event_records.score)
            OR trainer_event_records.rank IS DISTINCT FROM COALESCE(EXCLUDED.rank, trainer_event_records.rank)
            OR trainer_event_records.win_count IS DISTINCT FROM COALESCE(EXCLUDED.win_count, trainer_event_records.win_count)
            OR trainer_event_records.clear_count IS DISTINCT FROM COALESCE(EXCLUDED.clear_count, trainer_event_records.clear_count)
@@ -2489,6 +3257,7 @@ pub async fn ingestEventRecord(
     .bind(&account_id)
     .bind(&req.event_type)
     .bind(req.event_id)
+    .bind(&region)
     .bind(req.score)
     .bind(req.rank)
     .bind(req.win_count)
@@ -2548,6 +3317,9 @@ pub async fn ingestEventRecord(
         r2_turns_prefix: None,
     })
 }
+
+#[cfg(test)]
+mod trainee_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2694,6 +3466,8 @@ mod tests {
                 .map(|id| TraineeItemInput {
                     card_id: *id,
                     talent_level: 1,
+                    rarity: None,
+                    hint_levels: None,
                 })
                 .collect(),
         }
@@ -2838,5 +3612,76 @@ mod tests {
             deep = serde_json::json!({ "n": deep });
         }
         assert!(validateJsonbSize("details_json", &deep, 4096).is_err());
+    }
+
+    #[test]
+    fn extractsNormalizedRunColumnsAcrossLegacyAndModernShapes() {
+        let deck = serde_json::json!([
+            30028,
+            { "support_card_id": 30061, "limit_break_count": 4 },
+            { "card_id": 30028 },
+            { "id": 30137, "lb": 2 }
+        ]);
+        assert_eq!(extractDeckCardIds(&deck), vec![30028, 30061, 30137]);
+
+        let obj_stats = serde_json::json!({
+            "speed": 1500,
+            "stamina": 1100,
+            "power": 1200,
+            "guts": 800,
+            "wit": 1150
+        });
+        assert_eq!(
+            extractFinalStats(&obj_stats),
+            NormalizedFinalStats {
+                speed: Some(1500),
+                stamina: Some(1100),
+                power: Some(1200),
+                guts: Some(800),
+                wit: Some(1150),
+                total: Some(5750),
+            }
+        );
+
+        let arr_stats = serde_json::json!([1200, 900, 1000, 700, 1050]);
+        assert_eq!(
+            extractFinalStats(&arr_stats),
+            NormalizedFinalStats {
+                speed: Some(1200),
+                stamina: Some(900),
+                power: Some(1000),
+                guts: Some(700),
+                wit: Some(1050),
+                total: Some(4850),
+            }
+        );
+
+        let sparks = serde_json::json!({ "blue_stars": 3, "pink_stars": "2" });
+        assert_eq!(extractSparkStars(&sparks), (Some(3), Some(2)));
+
+        let skills = serde_json::json!([
+            { "skill_id": 1000013, "level": 4 },
+            { "skill_id": 202051, "level": 1 }
+        ]);
+        assert_eq!(extractFinalSkillIds(Some(&skills)), Some(vec![1000013, 202051]));
+
+        let lbs = extractDeckLimitBreaks(
+            &serde_json::json!([30028, 30061]),
+            Some(100101),
+            2,
+            &serde_json::json!({
+                "career_static": {
+                    "chara_info": {
+                        "card_id": 100101,
+                        "scenario_id": 2,
+                        "support_card_array": [{ "support_card_id": 30061, "limit_break_count": 3 }]
+                    }
+                }
+            }),
+            Some(&serde_json::json!([
+                { "support_card_id": 30028, "limit_break_count": 4 }
+            ])),
+        );
+        assert_eq!(lbs, Some(vec![4, 3]));
     }
 }
