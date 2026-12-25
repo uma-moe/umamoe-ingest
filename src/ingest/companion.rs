@@ -1714,6 +1714,7 @@ async fn uploadGzipJson(client: &R2Client, key: &str, value: &serde_json::Value)
 
 #[derive(sqlx::FromRow)]
 struct ExistingTrainingRunState {
+    account_id: String,
     run_mode: String,
     has_turn_log: bool,
     turn_count: i32,
@@ -1725,6 +1726,11 @@ struct ExistingTrainingRunState {
     rollup_counted: bool,
 }
 
+fn runOwnedByAnotherAccount() -> AppError {
+    AppError::BadRequest("run_id already exists for another account".into())
+}
+
+/// Loads the stored run, rejecting a run_id that belongs to a different account.
 async fn fetchExistingRunState(
     db: &PgPool,
     account_id: &str,
@@ -1732,16 +1738,20 @@ async fn fetchExistingRunState(
 ) -> Result<Option<ExistingTrainingRunState>> {
     let row = sqlx::query_as::<_, ExistingTrainingRunState>(
         r#"
-        SELECT run_mode, has_turn_log, turn_count, last_turn,
+        SELECT account_id, run_mode, has_turn_log, turn_count, last_turn,
                r2_key, r2_prefix, r2_turns_prefix, r2_size_bytes, rollup_counted
         FROM training_runs
-        WHERE account_id = $1 AND run_id = $2
+        WHERE run_id = $1
         "#,
     )
-    .bind(account_id)
     .bind(run_id)
     .fetch_optional(db)
     .await?;
+
+    if row.as_ref().is_some_and(|run| run.account_id != account_id) {
+        return Err(runOwnedByAnotherAccount());
+    }
+
     Ok(row)
 }
 
@@ -1980,7 +1990,7 @@ pub async fn ingestTrainingRunTurns(
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
 
-        sqlx::query(
+        let written = sqlx::query(
             r#"
             INSERT INTO training_runs (
                 run_id, account_id, card_id, scenario_id, region,
@@ -2036,6 +2046,7 @@ pub async fn ingestTrainingRunTurns(
                     ELSE training_runs.summary_metrics
                 END,
                 updated_at = NOW()
+            WHERE training_runs.account_id = EXCLUDED.account_id
             "#,
         )
         .bind(req.run_id)
@@ -2061,7 +2072,12 @@ pub async fn ingestTrainingRunTurns(
         .bind(&summary_metrics)
         .bind(started_at)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+
+        if written == 0 {
+            return Err(runOwnedByAnotherAccount());
+        }
 
         tx.commit().await?;
         Ok(())
@@ -2376,7 +2392,7 @@ pub async fn ingestTrainingRun(
             }
         }
 
-        sqlx::query(
+        let written = sqlx::query(
             r#"
             INSERT INTO training_runs (
                 run_id, account_id, trained_chara_id, card_id, scenario_id, region,
@@ -2451,6 +2467,7 @@ pub async fn ingestTrainingRun(
                 started_at = COALESCE(training_runs.started_at, EXCLUDED.started_at),
                 completed_at = EXCLUDED.completed_at,
                 updated_at = NOW()
+            WHERE training_runs.account_id = EXCLUDED.account_id
             "#,
         )
         .bind(run_id)
@@ -2492,7 +2509,12 @@ pub async fn ingestTrainingRun(
         .bind(req.started_at)
         .bind(completed_at)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+
+        if written == 0 {
+            return Err(runOwnedByAnotherAccount());
+        }
 
         if should_count_rollup {
             incrementRunRollup(
@@ -3682,6 +3704,9 @@ pub async fn ingestEventRecord(
         r2_turns_prefix: None,
     })
 }
+
+#[cfg(test)]
+mod run_ownership_tests;
 
 #[cfg(test)]
 mod trainee_tests;
