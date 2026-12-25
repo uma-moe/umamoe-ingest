@@ -2093,6 +2093,8 @@ pub async fn ingestTrainingRunTurns(
                 wit = COALESCE(EXCLUDED.wit, training_runs.wit),
                 total_stats = COALESCE(EXCLUDED.total_stats, training_runs.total_stats),
                 summary_metrics = CASE
+                    WHEN training_runs.status = 'completed' AND training_runs.summary_metrics <> '{}'::jsonb
+                        THEN training_runs.summary_metrics
                     WHEN EXCLUDED.summary_metrics <> '{}'::jsonb THEN EXCLUDED.summary_metrics
                     ELSE training_runs.summary_metrics
                 END,
