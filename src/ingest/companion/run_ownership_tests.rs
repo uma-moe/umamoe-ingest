@@ -31,7 +31,7 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
          CREATE TEMP TABLE training_runs (
              run_id uuid PRIMARY KEY, account_id varchar, trained_chara_id bigint, card_id int,
              scenario_id int, region varchar, run_mode varchar, status varchar,
-             has_turn_log boolean, turn_count int, last_turn int,
+             has_turn_log boolean, turn_count int, last_turn int, saved_turns smallint[] NOT NULL DEFAULT '{}',
              r2_key text, r2_prefix text, r2_turns_prefix text, r2_size_bytes bigint,
              rank_score bigint, luck_score double precision, final_stats jsonb, deck jsonb,
              deck_card_ids int[], deck_limit_breaks smallint[],
