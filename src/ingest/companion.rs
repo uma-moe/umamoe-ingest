@@ -1716,52 +1716,31 @@ pub(crate) fn shouldIgnoreRunUpdate(existing_status: Option<&str>, incoming_stat
     existing_status == Some("completed") && incoming_status != "completed"
 }
 
-pub(crate) fn parseTurnNumberFromKey(turns_prefix: &str, key: &str) -> Option<i32> {
-    let filename = key.strip_prefix(turns_prefix)?;
-    let stem = filename.strip_suffix(".json.gz")?;
-    let turn = stem.parse::<i32>().ok()?;
-    (1..=999).contains(&turn).then_some(turn)
-}
-
-pub(crate) fn summarizeSavedTurnKeys(turns_prefix: &str, keys: &[String]) -> (i32, i32) {
-    let mut unique_turns = BTreeSet::new();
-    for key in keys {
-        if let Some(turn) = parseTurnNumberFromKey(turns_prefix, key) {
-            unique_turns.insert(turn);
-        }
-    }
-    let count = unique_turns.len() as i32;
-    let max_turn = unique_turns.iter().copied().max().unwrap_or(0);
-    (count, max_turn)
-}
-
+/// Computes cumulative saved turn counts without listing R2 objects.
+/// Turns strictly above `existing_last_turn` increment the stored count,
+/// preventing gaps from inflating `turn_count` while avoiding double-counting
+/// retries or overlapping batches.
 pub(crate) fn resolveTurnCounts(
-    saved_turns: Option<(i32, i32)>,
     existing_turn_count: i32,
     existing_last_turn: i32,
-    batch_turn_count: i32,
-    batch_last_turn: i32,
+    uploaded_turns: &BTreeSet<i32>,
+    reported_turn_count: i32,
+    reported_last_turn: i32,
 ) -> (i32, i32) {
-    match saved_turns {
-        Some((saved_count, saved_max_turn)) if saved_count > 0 => (
-            saved_count,
-            existing_last_turn.max(batch_last_turn).max(saved_max_turn),
-        ),
-        _ => (
-            existing_turn_count.max(batch_turn_count),
-            existing_last_turn.max(batch_last_turn),
-        ),
-    }
-}
+    let batch_unique = uploaded_turns.len() as i32;
+    let new_turns_beyond_last = uploaded_turns.range((existing_last_turn + 1)..).count() as i32;
+    let batch_max = uploaded_turns.iter().next_back().copied().unwrap_or(0);
 
-async fn countSavedTurns(client: &R2Client, turns_prefix: &str) -> Option<(i32, i32)> {
-    match client.listKeys(client.runsBucket(), turns_prefix).await {
-        Ok(keys) => Some(summarizeSavedTurnKeys(turns_prefix, &keys)),
-        Err(err) => {
-            tracing::warn!("R2 listKeys failed for {turns_prefix}: {err:?}");
-            None
-        }
-    }
+    let last_turn = existing_last_turn.max(batch_max).max(reported_last_turn);
+    let cumulative = existing_turn_count.saturating_add(new_turns_beyond_last);
+    let raw_count = cumulative.max(batch_unique).max(reported_turn_count);
+    let turn_count = if last_turn > 0 {
+        raw_count.min(last_turn)
+    } else {
+        raw_count
+    };
+
+    (turn_count, last_turn)
 }
 
 #[derive(sqlx::FromRow)]
@@ -1989,10 +1968,8 @@ pub async fn ingestTrainingRunTurns(
     let mut uploaded_keys = Vec::with_capacity(turns.len());
     let mut uploaded_turns = BTreeSet::new();
     let mut batch_bytes = 0i64;
-    let mut max_turn = 0i32;
 
     for entry in &turns {
-        max_turn = max_turn.max(entry.turn);
         uploaded_turns.insert(entry.turn);
         let key = runTurnKey(&turns_prefix, entry.turn);
         let turn_doc = serde_json::json!({
@@ -2021,17 +1998,6 @@ pub async fn ingestTrainingRunTurns(
         }
     }
 
-    let prev_turn_count = existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
-    let prev_last_turn = existing.as_ref().and_then(|e| e.last_turn).unwrap_or(0);
-    let saved_turns = countSavedTurns(client, &turns_prefix).await;
-    let (new_turn_count, new_last_turn) = resolveTurnCounts(
-        saved_turns,
-        prev_turn_count,
-        prev_last_turn,
-        uploaded_turns.len() as i32,
-        max_turn,
-    );
-
     let final_stats = req.final_stats.unwrap_or_else(|| serde_json::json!({}));
     let deck = req.deck.unwrap_or_else(|| serde_json::json!([]));
     let summary_metrics = req.summary_metrics.unwrap_or_else(|| serde_json::json!({}));
@@ -2047,9 +2013,26 @@ pub async fn ingestTrainingRunTurns(
     let deck_card_ids = extractDeckCardIds(&deck);
     let stats = extractFinalStats(&final_stats);
 
-    let db_result: Result<()> = async {
+    let db_result: Result<(i32, bool)> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
+
+        let locked_existing = fetchExistingRunState(&mut *tx, &account_id, req.run_id).await?;
+        if let Some(ref ex) = locked_existing {
+            if ex.run_mode == "independent" {
+                return Err(AppError::BadRequest(
+                    "independent runs cannot store turn logs".into(),
+                ));
+            }
+        }
+
+        let prev_turn_count = locked_existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
+        let prev_last_turn = locked_existing
+            .as_ref()
+            .and_then(|e| e.last_turn)
+            .unwrap_or(0);
+        let (new_turn_count, new_last_turn) =
+            resolveTurnCounts(prev_turn_count, prev_last_turn, &uploaded_turns, 0, 0);
 
         let written = sqlx::query(
             r#"
@@ -2085,23 +2068,53 @@ pub async fn ingestTrainingRunTurns(
                 r2_turns_prefix = COALESCE(training_runs.r2_turns_prefix, EXCLUDED.r2_turns_prefix),
                 r2_size_bytes = COALESCE(training_runs.r2_size_bytes, 0) + COALESCE(EXCLUDED.r2_size_bytes, 0),
                 final_stats = CASE
+                    WHEN training_runs.status = 'completed' AND training_runs.final_stats <> '{}'::jsonb
+                        THEN training_runs.final_stats
                     WHEN EXCLUDED.final_stats <> '{}'::jsonb THEN EXCLUDED.final_stats
                     ELSE training_runs.final_stats
                 END,
                 deck = CASE
+                    WHEN training_runs.status = 'completed' AND jsonb_array_length(training_runs.deck) > 0
+                        THEN training_runs.deck
                     WHEN jsonb_array_length(EXCLUDED.deck) > 0 THEN EXCLUDED.deck
                     ELSE training_runs.deck
                 END,
                 deck_card_ids = CASE
+                    WHEN training_runs.status = 'completed' AND cardinality(training_runs.deck_card_ids) > 0
+                        THEN training_runs.deck_card_ids
                     WHEN cardinality(EXCLUDED.deck_card_ids) > 0 THEN EXCLUDED.deck_card_ids
                     ELSE training_runs.deck_card_ids
                 END,
-                speed = COALESCE(EXCLUDED.speed, training_runs.speed),
-                stamina = COALESCE(EXCLUDED.stamina, training_runs.stamina),
-                power = COALESCE(EXCLUDED.power, training_runs.power),
-                guts = COALESCE(EXCLUDED.guts, training_runs.guts),
-                wit = COALESCE(EXCLUDED.wit, training_runs.wit),
-                total_stats = COALESCE(EXCLUDED.total_stats, training_runs.total_stats),
+                speed = CASE
+                    WHEN training_runs.status = 'completed' AND training_runs.speed IS NOT NULL
+                        THEN training_runs.speed
+                    ELSE COALESCE(EXCLUDED.speed, training_runs.speed)
+                END,
+                stamina = CASE
+                    WHEN training_runs.status = 'completed' AND training_runs.stamina IS NOT NULL
+                        THEN training_runs.stamina
+                    ELSE COALESCE(EXCLUDED.stamina, training_runs.stamina)
+                END,
+                power = CASE
+                    WHEN training_runs.status = 'completed' AND training_runs.power IS NOT NULL
+                        THEN training_runs.power
+                    ELSE COALESCE(EXCLUDED.power, training_runs.power)
+                END,
+                guts = CASE
+                    WHEN training_runs.status = 'completed' AND training_runs.guts IS NOT NULL
+                        THEN training_runs.guts
+                    ELSE COALESCE(EXCLUDED.guts, training_runs.guts)
+                END,
+                wit = CASE
+                    WHEN training_runs.status = 'completed' AND training_runs.wit IS NOT NULL
+                        THEN training_runs.wit
+                    ELSE COALESCE(EXCLUDED.wit, training_runs.wit)
+                END,
+                total_stats = CASE
+                    WHEN training_runs.status = 'completed' AND training_runs.total_stats IS NOT NULL
+                        THEN training_runs.total_stats
+                    ELSE COALESCE(EXCLUDED.total_stats, training_runs.total_stats)
+                END,
                 summary_metrics = CASE
                     WHEN training_runs.status = 'completed' AND training_runs.summary_metrics <> '{}'::jsonb
                         THEN training_runs.summary_metrics
@@ -2143,25 +2156,28 @@ pub async fn ingestTrainingRunTurns(
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok((new_turn_count, locked_existing.is_none()))
     }
     .await;
 
-    if let Err(err) = db_result {
-        if is_new_row {
-            for k in uploaded_keys {
-                let _ = client.deleteObject(client.runsBucket(), &k).await;
+    let (new_turn_count, locked_is_new) = match db_result {
+        Ok(res) => res,
+        Err(err) => {
+            if is_new_row {
+                for k in uploaded_keys {
+                    let _ = client.deleteObject(client.runsBucket(), &k).await;
+                }
             }
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
 
     Ok(CompanionIngestResponse {
         status: "ok",
         skipped: false,
         reason: None,
         inserted: turns.len() as i64,
-        updated: i64::from(!is_new_row),
+        updated: i64::from(!locked_is_new),
         deleted: 0,
         total: i64::from(new_turn_count),
         id: Some(req.run_id),
@@ -2236,76 +2252,142 @@ pub async fn ingestTrainingRun(
     let folder_ts = req.started_at.unwrap_or(completed_at);
     let month_bucket = folder_ts.format("%Y-%m").to_string();
 
-    let (has_turn_log, turn_count, last_turn, r2_key, r2_prefix, r2_turns_prefix, r2_size_bytes) =
-        match req.run_mode {
-            RunMode::Manual => {
-                let client = r2.ok_or_else(|| {
-                    AppError::ServiceUnavailable(
-                        "R2 storage is not configured for manual run logs".into(),
-                    )
-                })?;
+    let (
+        has_turn_log,
+        r2_key,
+        r2_prefix,
+        r2_turns_prefix,
+        r2_size_bytes,
+        extracted_turns,
+        uploaded_turn_keys,
+    ) = match req.run_mode {
+        RunMode::Manual => {
+            let client = r2.ok_or_else(|| {
+                AppError::ServiceUnavailable(
+                    "R2 storage is not configured for manual run logs".into(),
+                )
+            })?;
 
-                let prefix = existing
-                    .as_ref()
-                    .and_then(|e| e.r2_prefix.clone())
-                    .unwrap_or_else(|| {
-                        runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, run_id)
+            let prefix = existing
+                .as_ref()
+                .and_then(|e| e.r2_prefix.clone())
+                .unwrap_or_else(|| {
+                    runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, run_id)
+                });
+            let turns_prefix = existing
+                .as_ref()
+                .and_then(|e| e.r2_turns_prefix.clone())
+                .unwrap_or_else(|| runTurnsPrefix(&prefix));
+            let meta_key = runMetaKey(&prefix);
+
+            let mut total_size = existing.as_ref().and_then(|e| e.r2_size_bytes).unwrap_or(0);
+            let mut uploaded_turn_keys = Vec::new();
+            let mut extracted_turns = BTreeSet::new();
+
+            if let Some(turn_log) = req.turn_log.as_ref().filter(|v| !v.is_null()) {
+                let turns = extractTurnItemsFromTurnLog(turn_log);
+                for entry in &turns {
+                    extracted_turns.insert(entry.turn);
+                    let key = runTurnKey(&turns_prefix, entry.turn);
+                    let turn_doc = serde_json::json!({
+                        "v": 2,
+                        "run_id": run_id,
+                        "account_id": account_id,
+                        "region": region,
+                        "scenario_id": req.scenario_id,
+                        "card_id": req.card_id,
+                        "turn": entry.turn,
+                        "capture_id": entry.capture_id,
+                        "captured_at": entry.captured_at.unwrap_or(completed_at),
+                        "payload": entry.payload,
                     });
-                let turns_prefix = existing
-                    .as_ref()
-                    .and_then(|e| e.r2_turns_prefix.clone())
-                    .unwrap_or_else(|| runTurnsPrefix(&prefix));
-                let meta_key = runMetaKey(&prefix);
-
-                let mut total_size = existing.as_ref().and_then(|e| e.r2_size_bytes).unwrap_or(0);
-                let mut uploaded_turn_keys = Vec::new();
-                let mut extracted_turns = BTreeSet::new();
-                let mut max_extracted_turn = 0i32;
-
-                if let Some(turn_log) = req.turn_log.as_ref().filter(|v| !v.is_null()) {
-                    let turns = extractTurnItemsFromTurnLog(turn_log);
-                    for entry in &turns {
-                        max_extracted_turn = max_extracted_turn.max(entry.turn);
-                        extracted_turns.insert(entry.turn);
-                        let key = runTurnKey(&turns_prefix, entry.turn);
-                        let turn_doc = serde_json::json!({
-                            "v": 2,
-                            "run_id": run_id,
-                            "account_id": account_id,
-                            "region": region,
-                            "scenario_id": req.scenario_id,
-                            "card_id": req.card_id,
-                            "turn": entry.turn,
-                            "capture_id": entry.capture_id,
-                            "captured_at": entry.captured_at.unwrap_or(completed_at),
-                            "payload": entry.payload,
-                        });
-                        match uploadGzipJson(client, &key, &turn_doc).await {
-                            Ok(size) => {
-                                total_size += size;
-                                uploaded_turn_keys.push(key);
+                    match uploadGzipJson(client, &key, &turn_doc).await {
+                        Ok(size) => {
+                            total_size += size;
+                            uploaded_turn_keys.push(key);
+                        }
+                        Err(err) => {
+                            for k in uploaded_turn_keys {
+                                let _ = client.deleteObject(client.runsBucket(), &k).await;
                             }
-                            Err(err) => {
-                                for k in uploaded_turn_keys {
-                                    let _ = client.deleteObject(client.runsBucket(), &k).await;
-                                }
-                                return Err(err);
-                            }
+                            return Err(err);
                         }
                     }
                 }
+            }
 
-                let prev_turn_count = existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
-                let prev_last_turn = existing.as_ref().and_then(|e| e.last_turn).unwrap_or(0);
-                let saved_turns = countSavedTurns(client, &turns_prefix).await;
-                let (final_turn_count, final_last_turn) = resolveTurnCounts(
-                    saved_turns,
-                    prev_turn_count,
-                    prev_last_turn,
-                    req.turn_count.unwrap_or(0).max(extracted_turns.len() as i32),
-                    req.last_turn.unwrap_or(0).max(max_extracted_turn),
-                );
+            let prev_turn_count = existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
+            let prev_last_turn = existing.as_ref().and_then(|e| e.last_turn).unwrap_or(0);
+            let reported_turn_count = if extracted_turns.is_empty() {
+                req.turn_count.unwrap_or(0)
+            } else {
+                0
+            };
+            let (meta_turn_count, meta_last_turn) = resolveTurnCounts(
+                prev_turn_count,
+                prev_last_turn,
+                &extracted_turns,
+                reported_turn_count,
+                req.last_turn.unwrap_or(0),
+            );
 
+            let meta_doc = serde_json::json!({
+                "v": 2,
+                "run_id": run_id,
+                "account_id": account_id,
+                "region": region,
+                "scenario_id": req.scenario_id,
+                "card_id": req.card_id,
+                "trained_chara_id": req.trained_chara_id,
+                "run_mode": "manual",
+                "status": status,
+                "turn_count": meta_turn_count,
+                "last_turn": meta_last_turn,
+                "rank_score": req.rank_score,
+                "luck_score": req.luck_score,
+                "final_stats": req.final_stats,
+                "deck": req.deck,
+                "parents": req.parents,
+                "sparks": req.sparks,
+                "summary_metrics": req.summary_metrics,
+                "started_at": req.started_at,
+                "completed_at": completed_at,
+            });
+            let meta_size = match uploadGzipJson(client, &meta_key, &meta_doc).await {
+                Ok(size) => size,
+                Err(err) => {
+                    if existing.is_none() {
+                        for k in uploaded_turn_keys {
+                            let _ = client.deleteObject(client.runsBucket(), &k).await;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            total_size += meta_size;
+
+            (
+                true,
+                Some(meta_key),
+                Some(prefix),
+                Some(turns_prefix),
+                Some(total_size),
+                extracted_turns,
+                uploaded_turn_keys,
+            )
+        }
+        RunMode::Independent => {
+            let prefix = existing
+                .as_ref()
+                .and_then(|e| e.r2_prefix.clone())
+                .unwrap_or_else(|| {
+                    runFolderPrefix(&account_id, RunMode::Independent, &month_bucket, run_id)
+                });
+            let meta_key = runMetaKey(&prefix);
+            let mut uploaded_size = existing.as_ref().and_then(|e| e.r2_size_bytes);
+            let mut stored_key = existing.as_ref().and_then(|e| e.r2_key.clone());
+
+            if let Some(client) = r2 {
                 let meta_doc = serde_json::json!({
                     "v": 2,
                     "run_id": run_id,
@@ -2314,10 +2396,8 @@ pub async fn ingestTrainingRun(
                     "scenario_id": req.scenario_id,
                     "card_id": req.card_id,
                     "trained_chara_id": req.trained_chara_id,
-                    "run_mode": "manual",
+                    "run_mode": "independent",
                     "status": status,
-                    "turn_count": final_turn_count,
-                    "last_turn": final_last_turn,
                     "rank_score": req.rank_score,
                     "luck_score": req.luck_score,
                     "final_stats": req.final_stats,
@@ -2328,81 +2408,23 @@ pub async fn ingestTrainingRun(
                     "started_at": req.started_at,
                     "completed_at": completed_at,
                 });
-                let meta_size = match uploadGzipJson(client, &meta_key, &meta_doc).await {
-                    Ok(size) => size,
-                    Err(err) => {
-                        if existing.is_none() {
-                            for k in uploaded_turn_keys {
-                                let _ = client.deleteObject(client.runsBucket(), &k).await;
-                            }
-                        }
-                        return Err(err);
-                    }
-                };
-                total_size += meta_size;
-
-                (
-                    true,
-                    final_turn_count,
-                    (final_last_turn > 0).then_some(final_last_turn),
-                    Some(meta_key),
-                    Some(prefix),
-                    Some(turns_prefix),
-                    Some(total_size),
-                )
+                let meta_size = uploadGzipJson(client, &meta_key, &meta_doc).await?;
+                uploaded_size = Some(meta_size);
+                stored_key = Some(meta_key);
             }
-            RunMode::Independent => {
-                let prefix = existing
-                    .as_ref()
-                    .and_then(|e| e.r2_prefix.clone())
-                    .unwrap_or_else(|| {
-                        runFolderPrefix(&account_id, RunMode::Independent, &month_bucket, run_id)
-                    });
-                let meta_key = runMetaKey(&prefix);
-                let mut uploaded_size = existing.as_ref().and_then(|e| e.r2_size_bytes);
-                let mut stored_key = existing.as_ref().and_then(|e| e.r2_key.clone());
 
-                if let Some(client) = r2 {
-                    let meta_doc = serde_json::json!({
-                        "v": 2,
-                        "run_id": run_id,
-                        "account_id": account_id,
-                        "region": region,
-                        "scenario_id": req.scenario_id,
-                        "card_id": req.card_id,
-                        "trained_chara_id": req.trained_chara_id,
-                        "run_mode": "independent",
-                        "status": status,
-                        "rank_score": req.rank_score,
-                        "luck_score": req.luck_score,
-                        "final_stats": req.final_stats,
-                        "deck": req.deck,
-                        "parents": req.parents,
-                        "sparks": req.sparks,
-                        "summary_metrics": req.summary_metrics,
-                        "started_at": req.started_at,
-                        "completed_at": completed_at,
-                    });
-                    let meta_size = uploadGzipJson(client, &meta_key, &meta_doc).await?;
-                    uploaded_size = Some(meta_size);
-                    stored_key = Some(meta_key);
-                }
+            (
+                false,
+                stored_key,
+                Some(prefix),
+                None,
+                uploaded_size,
+                BTreeSet::new(),
+                Vec::new(),
+            )
+        }
+    };
 
-                (
-                    false,
-                    0,
-                    None,
-                    stored_key,
-                    Some(prefix),
-                    None,
-                    uploaded_size,
-                )
-            }
-        };
-
-    let was_counted = existing.as_ref().is_some_and(|e| e.rollup_counted);
-    let should_count_rollup = !was_counted && status == "completed";
-    let next_rollup_counted = was_counted || should_count_rollup;
     let is_new_row = existing.is_none();
     let deck_card_ids = extractDeckCardIds(&req.deck);
     let stats = extractFinalStats(&req.final_stats);
@@ -2412,9 +2434,58 @@ pub async fn ingestTrainingRun(
         && has_turn_log)
         .then_some(now);
 
-    let db_result: Result<()> = async {
+    enum TrainingRunDbOutcome {
+        Written { is_new_row: bool },
+        IgnoredCompleted(ExistingTrainingRunState),
+    }
+
+    let db_result: Result<TrainingRunDbOutcome> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
+
+        let locked_existing = fetchExistingRunState(&mut *tx, &account_id, run_id).await?;
+        if let Some(ref ex) = locked_existing {
+            if ex.run_mode != req_mode_str {
+                return Err(AppError::BadRequest(format!(
+                    "run_id {run_id} already exists with run_mode '{}' and cannot change to '{req_mode_str}'",
+                    ex.run_mode
+                )));
+            }
+            if shouldIgnoreRunUpdate(Some(ex.status.as_str()), &status) {
+                tx.commit().await?;
+                return Ok(TrainingRunDbOutcome::IgnoredCompleted(
+                    locked_existing.unwrap(),
+                ));
+            }
+        }
+
+        let locked_is_new_row = locked_existing.is_none();
+        let was_counted = locked_existing.as_ref().is_some_and(|e| e.rollup_counted);
+        let should_count_rollup = !was_counted && status == "completed";
+        let next_rollup_counted = was_counted || should_count_rollup;
+        let (turn_count, last_turn) = match req.run_mode {
+            RunMode::Manual => {
+                let prev_turn_count = locked_existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
+                let prev_last_turn = locked_existing
+                    .as_ref()
+                    .and_then(|e| e.last_turn)
+                    .unwrap_or(0);
+                let reported_turn_count = if extracted_turns.is_empty() {
+                    req.turn_count.unwrap_or(0)
+                } else {
+                    0
+                };
+                let (count, last) = resolveTurnCounts(
+                    prev_turn_count,
+                    prev_last_turn,
+                    &extracted_turns,
+                    reported_turn_count,
+                    req.last_turn.unwrap_or(0),
+                );
+                (count, (last > 0).then_some(last))
+            }
+            RunMode::Independent => (0, None),
+        };
 
         let (mut talent_level, mut final_skill_ids, mut deck_limit_breaks) = (
             None::<i16>,
@@ -2592,7 +2663,11 @@ pub async fn ingestTrainingRun(
 
         // Zero rows means another account owns the run (an error) or it was completed meanwhile (ignored).
         if written == 0 {
-            fetchExistingRunState(&mut *tx, &account_id, run_id).await?;
+            if let Some(ex) = fetchExistingRunState(&mut *tx, &account_id, run_id).await? {
+                tx.commit().await?;
+                return Ok(TrainingRunDbOutcome::IgnoredCompleted(ex));
+            }
+            return Err(runOwnedByAnotherAccount());
         }
 
         if should_count_rollup {
@@ -2615,32 +2690,57 @@ pub async fn ingestTrainingRun(
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(TrainingRunDbOutcome::Written {
+            is_new_row: locked_is_new_row,
+        })
     }
     .await;
 
-    if let Err(err) = db_result {
-        if is_new_row {
-            if let (Some(client), Some(key)) = (r2, r2_key.as_deref()) {
-                let _ = client.deleteObject(client.runsBucket(), key).await;
+    let outcome = match db_result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if is_new_row {
+                if let Some(client) = r2 {
+                    if let Some(key) = r2_key.as_deref() {
+                        let _ = client.deleteObject(client.runsBucket(), key).await;
+                    }
+                    for key in &uploaded_turn_keys {
+                        let _ = client.deleteObject(client.runsBucket(), key).await;
+                    }
+                }
             }
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
 
-    Ok(CompanionIngestResponse {
-        status: "ok",
-        skipped: false,
-        reason: None,
-        inserted: i64::from(is_new_row),
-        updated: i64::from(!is_new_row),
-        deleted: 0,
-        total: 1,
-        id: Some(run_id),
-        r2_key,
-        r2_prefix,
-        r2_turns_prefix,
-    })
+    match outcome {
+        TrainingRunDbOutcome::IgnoredCompleted(ex) => Ok(CompanionIngestResponse {
+            status: "ok",
+            skipped: false,
+            reason: None,
+            inserted: 0,
+            updated: 0,
+            deleted: 0,
+            total: 1,
+            id: Some(run_id),
+            r2_key: ex.r2_key,
+            r2_prefix: ex.r2_prefix,
+            r2_turns_prefix: ex.r2_turns_prefix,
+        }),
+        TrainingRunDbOutcome::Written { is_new_row } => Ok(CompanionIngestResponse {
+            status: "ok",
+            skipped: false,
+            reason: None,
+            inserted: i64::from(is_new_row),
+            updated: i64::from(!is_new_row),
+            deleted: 0,
+            total: 1,
+            id: Some(run_id),
+            r2_key,
+            r2_prefix,
+            r2_turns_prefix,
+        }),
+    }
 }
 
 fn normalizeReplayRaceKind(race_kind: &str, race_id: Option<i64>, cm_id: Option<i32>) -> &str {
@@ -4235,21 +4335,28 @@ mod tests {
     }
 
     #[test]
-    fn summarizesAndResolvesSavedTurnCountsAcrossTwoPcs() {
-        let prefix = "u/123456/runs/manual/2026-12/00000000-0000-0000-0000-000000000000/turns/";
-        let mut keys: Vec<String> = (1..=30).map(|t| runTurnKey(prefix, t)).collect();
-        keys.extend((31..=72).map(|t| runTurnKey(prefix, t)));
-        keys.push(runTurnKey(prefix, 30));
-        keys.push(format!("{prefix}notes.txt"));
+    fn resolvesSavedTurnCountsWithoutListingR2() {
+        let turns = |range: std::ops::RangeInclusive<i32>| range.collect::<BTreeSet<_>>();
+        let empty = BTreeSet::new();
 
-        assert_eq!(summarizeSavedTurnKeys(prefix, &keys), (72, 72));
-        assert_eq!(resolveTurnCounts(Some((72, 72)), 30, 30, 42, 72), (72, 72));
+        // Single-PC incremental uploads, then contiguous cross-PC continuation.
+        assert_eq!(resolveTurnCounts(0, 0, &turns(1..=30), 0, 0), (30, 30));
+        assert_eq!(resolveTurnCounts(30, 30, &turns(31..=72), 0, 0), (72, 72));
 
-        let mut gapped: Vec<String> = (1..=30).map(|t| runTurnKey(prefix, t)).collect();
-        gapped.extend((41..=72).map(|t| runTurnKey(prefix, t)));
-        assert_eq!(summarizeSavedTurnKeys(prefix, &gapped), (62, 72));
-        assert_eq!(resolveTurnCounts(Some((62, 72)), 30, 30, 32, 72), (62, 72));
+        // Cross-PC continuation with a gap (31..=40 missing) does not inflate turn_count to 72.
+        assert_eq!(resolveTurnCounts(30, 30, &turns(41..=72), 0, 0), (62, 72));
 
-        assert_eq!(resolveTurnCounts(None, 30, 30, 42, 72), (42, 72));
+        // Final run summary from PC B (reporting only its own 32 turns) preserves cumulative count.
+        assert_eq!(resolveTurnCounts(62, 72, &empty, 32, 72), (62, 72));
+
+        // Overlapping batch and retries do not double-count already-saved turns.
+        assert_eq!(resolveTurnCounts(35, 35, &turns(30..=72), 0, 0), (72, 72));
+        assert_eq!(resolveTurnCounts(30, 30, &turns(28..=30), 0, 0), (30, 30));
+        assert_eq!(resolveTurnCounts(50, 60, &turns(25..=26), 0, 0), (50, 60));
+
+        // Single-shot turn_log with a gap counts unique turns rather than last_turn.
+        let mut gapped = turns(1..=30);
+        gapped.extend(41..=72);
+        assert_eq!(resolveTurnCounts(0, 0, &gapped, 0, 72), (62, 72));
     }
 }
