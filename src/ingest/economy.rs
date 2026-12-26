@@ -191,6 +191,7 @@ pub async fn ingestEconomy(
             r2_key: None,
             r2_prefix: None,
             r2_turns_prefix: None,
+            bot_verification: None,
         });
     }
 
@@ -389,6 +390,7 @@ pub async fn ingestEconomy(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 

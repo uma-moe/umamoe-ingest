@@ -126,6 +126,9 @@ pub struct CompanionIngestResponse {
     pub r2_prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r2_turns_prefix: Option<String>,
+    /// What our bots saw for an uploaded run: `verified`, `mismatch` or `unseen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_verification: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
