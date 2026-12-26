@@ -665,6 +665,7 @@ pub(super) fn skippedResponse(category: &str) -> CompanionIngestResponse {
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     }
 }
 
@@ -763,6 +764,7 @@ pub async fn ingestProfile(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -893,6 +895,7 @@ pub async fn ingestSupportRoster(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -1053,6 +1056,7 @@ pub async fn ingestTrainees(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -1312,6 +1316,7 @@ pub async fn ingestCmResult(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -1434,6 +1439,7 @@ pub async fn ingestAchievements(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -1577,6 +1583,7 @@ pub async fn ingestGachaPulls(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -1743,6 +1750,11 @@ async fn fetchExistingRunState(
     .fetch_optional(db)
     .await?;
     Ok(row)
+}
+
+// Shared runs show their ID publicly, so it must never be enough to overwrite the run.
+fn foreignRunError(run_id: Uuid) -> AppError {
+    AppError::BadRequest(format!("run_id {run_id} belongs to another trainer"))
 }
 
 async fn incrementRunRollup(
@@ -1980,7 +1992,7 @@ pub async fn ingestTrainingRunTurns(
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
 
-        sqlx::query(
+        let stored = sqlx::query(
             r#"
             INSERT INTO training_runs (
                 run_id, account_id, card_id, scenario_id, region,
@@ -2036,6 +2048,7 @@ pub async fn ingestTrainingRunTurns(
                     ELSE training_runs.summary_metrics
                 END,
                 updated_at = NOW()
+            WHERE training_runs.account_id = EXCLUDED.account_id
             "#,
         )
         .bind(req.run_id)
@@ -2062,6 +2075,9 @@ pub async fn ingestTrainingRunTurns(
         .bind(started_at)
         .execute(&mut *tx)
         .await?;
+        if stored.rows_affected() == 0 {
+            return Err(foreignRunError(req.run_id));
+        }
 
         tx.commit().await?;
         Ok(())
@@ -2089,6 +2105,7 @@ pub async fn ingestTrainingRunTurns(
         r2_key: existing_meta_key,
         r2_prefix: Some(prefix),
         r2_turns_prefix: Some(turns_prefix),
+        bot_verification: None,
     })
 }
 
@@ -2322,7 +2339,7 @@ pub async fn ingestTrainingRun(
         && has_turn_log)
         .then_some(now);
 
-    let db_result: Result<()> = async {
+    let db_result: Result<String> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
 
@@ -2376,7 +2393,8 @@ pub async fn ingestTrainingRun(
             }
         }
 
-        sqlx::query(
+        // A database trigger compares the run with bot data and sets bot_verification.
+        let bot_verification = sqlx::query_scalar::<_, String>(
             r#"
             INSERT INTO training_runs (
                 run_id, account_id, trained_chara_id, card_id, scenario_id, region,
@@ -2451,6 +2469,8 @@ pub async fn ingestTrainingRun(
                 started_at = COALESCE(training_runs.started_at, EXCLUDED.started_at),
                 completed_at = EXCLUDED.completed_at,
                 updated_at = NOW()
+            WHERE training_runs.account_id = EXCLUDED.account_id
+            RETURNING bot_verification
             "#,
         )
         .bind(run_id)
@@ -2491,8 +2511,9 @@ pub async fn ingestTrainingRun(
         .bind(next_rollup_counted)
         .bind(req.started_at)
         .bind(completed_at)
-        .execute(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| foreignRunError(run_id))?;
 
         if should_count_rollup {
             incrementRunRollup(
@@ -2514,18 +2535,21 @@ pub async fn ingestTrainingRun(
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(bot_verification)
     }
     .await;
 
-    if let Err(err) = db_result {
-        if is_new_row {
-            if let (Some(client), Some(key)) = (r2, r2_key.as_deref()) {
-                let _ = client.deleteObject(client.runsBucket(), key).await;
+    let bot_verification = match db_result {
+        Ok(status) => status,
+        Err(err) => {
+            if is_new_row {
+                if let (Some(client), Some(key)) = (r2, r2_key.as_deref()) {
+                    let _ = client.deleteObject(client.runsBucket(), key).await;
+                }
             }
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
 
     Ok(CompanionIngestResponse {
         status: "ok",
@@ -2539,6 +2563,7 @@ pub async fn ingestTrainingRun(
         r2_key,
         r2_prefix,
         r2_turns_prefix,
+        bot_verification: Some(bot_verification),
     })
 }
 
@@ -2722,6 +2747,7 @@ pub async fn ingestRaceReplay(
             r2_key: existing_r2_key,
             r2_prefix: None,
             r2_turns_prefix: None,
+            bot_verification: None,
         });
     }
 
@@ -2858,6 +2884,7 @@ pub async fn ingestRaceReplay(
         r2_key: if inserted > 0 { r2_key } else { None },
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -3208,6 +3235,7 @@ pub async fn ingestLohResult(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -3349,6 +3377,7 @@ pub async fn ingestLohRankings(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -3452,6 +3481,7 @@ pub async fn ingestTtCutoff(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -3543,6 +3573,7 @@ pub async fn ingestCmCharaStats(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
@@ -3680,9 +3711,12 @@ pub async fn ingestEventRecord(
         r2_key: None,
         r2_prefix: None,
         r2_turns_prefix: None,
+        bot_verification: None,
     })
 }
 
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod trainee_tests;
 
