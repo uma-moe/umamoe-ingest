@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::ingest::{
-    isSyncEnabled, lockAccountIngest, resolveAccountId,
+    isSyncEnabled, lockAccountIngest, race_check, resolveAccountId,
     run_check::{self, RunResult},
     AppError, Result,
 };
@@ -3022,19 +3022,20 @@ pub async fn ingestRaceReplay(
         return Ok(skippedResponse("replays"));
     }
 
-    let replay_id = req.replay_id.unwrap_or_else(Uuid::new_v4);
-    if let Some((existing_account, existing_r2_key)) = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT account_id, r2_key FROM race_replays WHERE replay_id = $1",
+    let sent_id = req.replay_id.unwrap_or_else(Uuid::new_v4);
+    let own_id = race_check::ownReplayId(sent_id, &account_id);
+    let existing: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT replay_id, account_id, r2_key FROM race_replays WHERE replay_id IN ($1, $2)",
     )
-    .bind(replay_id)
-    .fetch_optional(db)
-    .await?
+    .bind(sent_id)
+    .bind(own_id)
+    .fetch_all(db)
+    .await?;
+    let replay_id = if existing.is_empty() { sent_id } else { own_id };
+    if let Some((replay_id, _, existing_r2_key)) = existing
+        .into_iter()
+        .find(|(_, existing_account, _)| *existing_account == account_id)
     {
-        if existing_account != account_id {
-            return Err(AppError::BadRequest(
-                "replay_id already exists for another account".into(),
-            ));
-        }
         return Ok(CompanionIngestResponse {
             status: "ok",
             skipped: false,
@@ -3170,6 +3171,23 @@ pub async fn ingestRaceReplay(
             return Err(err);
         }
     };
+    if inserted == 0 {
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT account_id FROM race_replays WHERE replay_id = $1")
+                .bind(replay_id)
+                .fetch_optional(db)
+                .await?;
+        if owner.is_some_and(|owner| owner != account_id) {
+            // Someone else in the room was faster by a moment. The next try finds their row.
+            if let (Some(client), Some(key)) = (r2, r2_key.as_deref()) {
+                let _ = client.deleteObject(client.replaysBucket(), key).await;
+            }
+            return Err(AppError::ServiceUnavailable(
+                "This race is being stored right now".into(),
+            ));
+        }
+    }
+    race_check::noteRace(db, &account_id, replay_id, &req.replay_payload).await;
 
     Ok(CompanionIngestResponse {
         status: "ok",
