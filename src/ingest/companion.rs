@@ -4,7 +4,11 @@ use chrono::{DateTime, Timelike, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::ingest::{isSyncEnabled, lockAccountIngest, resolveAccountId, AppError, Result};
+use crate::ingest::{
+    isSyncEnabled, lockAccountIngest, resolveAccountId,
+    run_check::{self, RunResult},
+    AppError, Result,
+};
 use crate::r2::{gzipBytes, R2Client};
 use crate::types::companion::{
     AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
@@ -1985,6 +1989,27 @@ pub async fn ingestTrainingRunTurns(
         }
     }
 
+    let is_finished = existing.as_ref().is_some_and(|e| e.status == "completed");
+    let log = run_check::load(db, &account_id, req.run_id).await;
+    if let Some(ref ex) = existing {
+        run_check::closeTurns(&mut turns, log.as_ref(), &ex.saved_turns, is_finished);
+        if turns.is_empty() {
+            return Ok(CompanionIngestResponse {
+                status: "ok",
+                skipped: false,
+                reason: None,
+                inserted: 0,
+                updated: 0,
+                deleted: 0,
+                total: i64::from(ex.turn_count),
+                id: Some(req.run_id),
+                r2_key: ex.r2_key.clone(),
+                r2_prefix: ex.r2_prefix.clone(),
+                r2_turns_prefix: ex.r2_turns_prefix.clone(),
+            });
+        }
+    }
+
     let now = Utc::now();
     let started_at = req.started_at.unwrap_or(now);
     let month_bucket = started_at.format("%Y-%m").to_string();
@@ -2224,6 +2249,11 @@ pub async fn ingestTrainingRunTurns(
         }
     };
 
+    if !is_finished {
+        let build = (req.card_id, deck_card_ids.as_slice());
+        run_check::noteTurns(db, req.run_id, log, &turns, build).await;
+    }
+
     Ok(CompanionIngestResponse {
         status: "ok",
         skipped: false,
@@ -2299,6 +2329,10 @@ pub async fn ingestTrainingRun(
         }
     }
 
+    let log = match req.run_mode {
+        RunMode::Manual => run_check::load(db, &account_id, run_id).await,
+        RunMode::Independent => None,
+    };
     let now = Utc::now();
     let completed_at = req.completed_at.unwrap_or(now);
     let folder_ts = req.started_at.unwrap_or(completed_at);
@@ -2337,7 +2371,10 @@ pub async fn ingestTrainingRun(
             let mut extracted_turns = BTreeSet::new();
 
             if let Some(turn_log) = req.turn_log.as_ref().filter(|v| !v.is_null()) {
-                let turns = extractTurnItemsFromTurnLog(turn_log);
+                let mut turns = extractTurnItemsFromTurnLog(turn_log);
+                if let Some(ref ex) = existing {
+                    run_check::closeTurns(&mut turns, log.as_ref(), &ex.saved_turns, true);
+                }
                 for entry in &turns {
                     extracted_turns.insert(entry.turn);
                     let key = runTurnKey(&turns_prefix, entry.turn);
@@ -2779,6 +2816,26 @@ pub async fn ingestTrainingRun(
             return Err(err);
         }
     };
+
+    if status == "completed" && matches!(outcome, TrainingRunDbOutcome::Written { .. }) {
+        let result = RunResult {
+            stats: [
+                stats.speed,
+                stats.stamina,
+                stats.power,
+                stats.guts,
+                stats.wit,
+            ]
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|stats| stats.try_into().ok())
+            .map(|stats: [i16; 5]| stats.map(i32::from)),
+            rating: req.rank_score,
+            card_id: req.card_id,
+            deck: deck_card_ids,
+        };
+        run_check::noteResult(db, run_id, log, &result).await;
+    }
 
     match outcome {
         TrainingRunDbOutcome::IgnoredCompleted(ex) => Ok(CompanionIngestResponse {

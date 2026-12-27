@@ -13,6 +13,7 @@ mod character;
 pub mod companion;
 pub mod economy;
 pub mod rewards;
+pub mod run_check;
 pub mod signature;
 
 use character::{hasChanged, parseGameTime};
