@@ -79,6 +79,9 @@ pub(crate) fn errorResponseParts(
         AppError::NotFound(msg) => (StatusCode::NOT_FOUND, None, msg.clone(), None),
         AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, None, msg.clone(), None),
         AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, None, msg.clone(), None),
+        AppError::UploadRefused { code, message } => {
+            (StatusCode::FORBIDDEN, Some(code), message.clone(), None)
+        }
         AppError::AccountNotLinked {
             message,
             account_id,

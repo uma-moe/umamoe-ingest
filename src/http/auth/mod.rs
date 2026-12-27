@@ -7,12 +7,14 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::AppState;
 
 mod backend;
 mod headers;
+mod installation;
 
 // Keep declarations under types/ without exposing private authentication fields.
 include!("../../types/http/auth.rs");
@@ -24,6 +26,7 @@ impl AuthRejection {
         Self {
             message: message.into(),
             status: StatusCode::UNAUTHORIZED,
+            code: None,
         }
     }
 
@@ -31,6 +34,7 @@ impl AuthRejection {
         Self {
             message: message.into(),
             status: StatusCode::FORBIDDEN,
+            code: None,
         }
     }
 
@@ -38,14 +42,26 @@ impl AuthRejection {
         Self {
             message: message.into(),
             status: StatusCode::BAD_GATEWAY,
+            code: None,
         }
+    }
+
+    fn withCode(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
     }
 }
 
 impl IntoResponse for AuthRejection {
     fn into_response(self) -> Response {
-        let body = Json(json!({ "error": self.message, "status": self.status.as_u16() }));
-        (self.status, body).into_response()
+        let mut body = json!({ "error": self.message, "status": self.status.as_u16() });
+        if let Some(code) = self.code {
+            body["code"] = json!(code);
+        }
+        if self.code == Some(COMPANION_CLOCK_OFF) {
+            body["server_time"] = json!(Utc::now().timestamp());
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -66,7 +82,10 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             AuthRejection::forbidden("Authenticated credential did not identify a user")
         })?;
 
-        Ok(Self { user_id })
+        Ok(Self {
+            user_id,
+            installation: context.installation,
+        })
     }
 }
 
@@ -84,8 +103,19 @@ pub async fn requireAuth(
     .await
     {
         AuthDecision::Allow(context) => {
+            let path = request.uri().path();
+            if context.installation.is_none() && isPhasedOut(state.signed_from, path) {
+                return AuthRejection::forbidden(
+                    "This version of Umapyon is too old. Update it to keep uploading",
+                )
+                .withCode("companion_outdated")
+                .into_response();
+            }
             request.extensions_mut().insert(context);
-            next.run(request).await
+            match installation::bindBody(request).await {
+                Ok(request) => next.run(request).await,
+                Err(rejection) => rejection.into_response(),
+            }
         }
         AuthDecision::Bootstrap(headers) => {
             let mut response = next.run(request).await;
@@ -98,6 +128,18 @@ pub async fn requireAuth(
     }
 }
 
+/// Fails on a typo, because old versions could otherwise keep uploading unnoticed.
+pub fn signedFrom(text: Option<&str>) -> Result<Option<DateTime<Utc>>, chrono::ParseError> {
+    text.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| DateTime::parse_from_rfc3339(text).map(|from| from.to_utc()))
+        .transpose()
+}
+
+fn isPhasedOut(signed_from: Option<DateTime<Utc>>, path: &str) -> bool {
+    signed_from.is_some_and(|from| Utc::now() >= from) && !UNSIGNED_PATHS.contains(&path)
+}
+
 async fn authorizeRequest(
     backend: &AuthBackend,
     method: &Method,
@@ -107,7 +149,12 @@ async fn authorizeRequest(
     let context = buildContext(method, uri, headers);
     logAuthRequest(&context, headers);
 
+    if installation::isSigned(headers) {
+        return installation::authorize(backend, context, headers).await;
+    }
+
     if let Some(companion_token) = headers::extractCompanionToken(headers) {
+        installation::logServerCheck(headers);
         tracing::info!(
             method = %context.method,
             path = %context.path,
@@ -129,7 +176,10 @@ async fn authorizeRequest(
                         "Backend accepted companion session without user_id"
                     );
                 }
-                AuthDecision::Allow(AuthContext { user_id })
+                AuthDecision::Allow(AuthContext {
+                    user_id,
+                    installation: None,
+                })
             }
             Ok(response) => {
                 tracing::warn!(
@@ -182,7 +232,10 @@ async fn authorizeRequest(
                         "Backend accepted bearer token without user_id"
                     );
                 }
-                AuthDecision::Allow(AuthContext { user_id })
+                AuthDecision::Allow(AuthContext {
+                    user_id,
+                    installation: None,
+                })
             }
             Ok(response) => {
                 tracing::warn!(
@@ -227,6 +280,7 @@ async fn authorizeRequest(
         {
             Ok(response) if response.valid => AuthDecision::Allow(AuthContext {
                 user_id: response.userId(),
+                installation: None,
             }),
             Ok(response) => {
                 tracing::warn!(
@@ -262,6 +316,7 @@ async fn authorizeRequest(
             {
                 AuthDecision::Allow(AuthContext {
                     user_id: response.userId(),
+                    installation: None,
                 })
             }
             Ok(response) => {
@@ -332,7 +387,7 @@ fn logAuthRequest(context: &RequestContext, headers: &HeaderMap) {
 
 #[cfg(test)]
 mod tests {
-    use super::{buildContext, headers, CompanionSessionVerify, VerifyInternalResponse};
+    use super::{buildContext, headers, signedFrom, CompanionSessionVerify, VerifyInternalResponse};
     use axum::http::{HeaderMap, HeaderValue, Method, Uri};
     use uuid::Uuid;
 
@@ -414,5 +469,18 @@ mod tests {
             }),
         };
         assert_eq!(resp.userId(), Some(uid));
+    }
+
+    #[test]
+    fn aBrokenStartTimeIsNoticed() {
+        for empty in [None, Some(""), Some("  ")] {
+            assert_eq!(signedFrom(empty), Ok(None));
+        }
+        assert!(signedFrom(Some(" 2027-01-10T00:00:00Z "))
+            .unwrap()
+            .is_some());
+        for broken in ["2027-01-10", "soon", "10.01.2027"] {
+            assert!(signedFrom(Some(broken)).is_err());
+        }
     }
 }

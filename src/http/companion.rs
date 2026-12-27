@@ -10,14 +10,16 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::ingest::{self, companion, AppError, Result, VeteranCharacter};
+use crate::ingest::{
+    self, companion, signature::{noteSignature, verifyUpload}, AppError, Result, VeteranCharacter,
+};
 use crate::r2::gzipBytes;
 use crate::types::companion::{
     AchievementsIngestRequest, BatchIngestItem, BatchIngestItemResult, BatchIngestRequest,
     BatchIngestResponse, CmCharaStatsIngestRequest, CmResultIngestRequest, CompanionIngestResponse,
     CrashReportIngestRequest, CrashReportIngestResponse, EconomyIngestRequest,
     EventRecordIngestRequest, GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest,
-    LohResultIngestRequest, ProfileIngestRequest, RaceReplayIngestRequest,
+    LohResultIngestRequest, ProfileIngestRequest, RaceReplayIngestRequest, SignedBatch, SignedRecord,
     SupportRosterIngestRequest, TraineesIngestRequest, TrainingRunIngestRequest,
     TrainingRunTurnsIngestRequest, TtCutoffIngestRequest, MAX_BATCH_ITEMS,
     MAX_CRASH_LOG_TAIL_BYTES, MAX_CRASH_REPORT_BYTES, MAX_CRASH_SUMMARY_BYTES,
@@ -148,15 +150,22 @@ pub async fn trainingRun(
     body: Bytes,
 ) -> Result<Json<CompanionIngestResponse>> {
     let req: TrainingRunIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
-    companion::ingestTrainingRun(
+    let response = companion::ingestTrainingRun(
         &state.db,
         state.r2.as_deref(),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
     )
-    .await
-    .map(Json)
+    .await?;
+    noteSignature(
+        &state.db,
+        SignedRecord::Run,
+        &response,
+        authenticated.installation.is_some(),
+    )
+    .await;
+    Ok(Json(response))
 }
 
 pub async fn trainingRunTurn(
@@ -167,15 +176,22 @@ pub async fn trainingRunTurn(
     body: Bytes,
 ) -> Result<Json<CompanionIngestResponse>> {
     let req: TrainingRunTurnsIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
-    companion::ingestTrainingRunTurns(
+    let response = companion::ingestTrainingRunTurns(
         &state.db,
         state.r2.as_deref(),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
     )
-    .await
-    .map(Json)
+    .await?;
+    noteSignature(
+        &state.db,
+        SignedRecord::Run,
+        &response,
+        authenticated.installation.is_some(),
+    )
+    .await;
+    Ok(Json(response))
 }
 
 pub async fn raceReplay(
@@ -186,15 +202,22 @@ pub async fn raceReplay(
     body: Bytes,
 ) -> Result<Json<CompanionIngestResponse>> {
     let req: RaceReplayIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
-    companion::ingestRaceReplay(
+    let response = companion::ingestRaceReplay(
         &state.db,
         state.r2.as_deref(),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
     )
-    .await
-    .map(Json)
+    .await?;
+    noteSignature(
+        &state.db,
+        SignedRecord::Replay,
+        &response,
+        authenticated.installation.is_some(),
+    )
+    .await;
+    Ok(Json(response))
 }
 
 pub async fn heartbeat(
@@ -352,7 +375,9 @@ pub async fn batch(
     authenticated: AuthenticatedUser,
     body: Bytes,
 ) -> Result<Json<BatchIngestResponse>> {
-    let req: BatchIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
+    integrityGuard(&state.signing, &headers, &body)?;
+    let decoded = decodeRequestBody(&headers, &body)?;
+    let req: BatchIngestRequest = deserialize(noAuthLeakGuard(&decoded)?)?;
     if req.items.is_empty() {
         return Err(AppError::BadRequest(
             "Batch items list must not be empty".into(),
@@ -364,19 +389,30 @@ pub async fn batch(
         )));
     }
 
+    let saved_at = match authenticated.installation {
+        Some(key) => verifyUploads(&key, &decoded)?,
+        None => req.items.iter().map(|_| Ok(None)).collect(),
+    };
+
     let total = req.items.len();
     let mut results = Vec::with_capacity(total);
     let mut succeeded = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
-    for (index, item) in req.items.into_iter().enumerate() {
+    for (index, (item, saved_at)) in req.items.into_iter().zip(saved_at).enumerate() {
         let item_id = item.id.clone();
         let kind = item.kind.clone();
         let item_account_id = item.account_id.clone();
         let account_override = item_account_id.as_deref().or(params.account_id.as_deref());
 
-        match executeBatchItem(&state, authenticated.user_id, account_override, item).await {
+        let outcome = match saved_at {
+            Ok(saved_at) => {
+                executeBatchItem(&state, &authenticated, account_override, item, saved_at).await
+            }
+            Err(refusal) => Err(refusal),
+        };
+        match outcome {
             Ok((is_skipped, response)) => {
                 if is_skipped {
                     skipped += 1;
@@ -431,6 +467,18 @@ pub async fn batch(
     }))
 }
 
+/// One answer for every upload, so a changed one does not hold back the others.
+fn verifyUploads(key: &[u8; 32], batch: &[u8]) -> Result<Vec<Result<Option<DateTime<Utc>>>>> {
+    let batch: SignedBatch<'_> = serde_json::from_slice(batch)
+        .map_err(|e| AppError::BadRequest(format!("Invalid JSON: {e}")))?;
+    let now = Utc::now();
+    Ok(batch
+        .items
+        .iter()
+        .map(|upload| verifyUpload(key, upload, now).map(Some))
+        .collect())
+}
+
 fn serializeBatchOk<T: Serialize>(resp: &T) -> Result<serde_json::Value> {
     serde_json::to_value(resp)
         .map_err(|e| AppError::Internal(format!("Failed to serialize batch item response: {e}")))
@@ -442,10 +490,12 @@ fn parseBatchPayload<T: DeserializeOwned>(payload: serde_json::Value) -> Result<
 
 async fn executeBatchItem(
     state: &AppState,
-    user_id: uuid::Uuid,
+    authenticated: &AuthenticatedUser,
     account_id: Option<&str>,
     item: BatchIngestItem,
+    saved_at: Option<DateTime<Utc>>,
 ) -> Result<(bool, serde_json::Value)> {
+    let user_id = authenticated.user_id;
     match item.kind.as_str() {
         "profile" => {
             let req: ProfileIngestRequest = parseBatchPayload(item.payload)?;
@@ -492,10 +542,12 @@ async fn executeBatchItem(
                 req,
             )
             .await?;
+            noteSignature(&state.db, SignedRecord::Run, &resp, authenticated.installation.is_some()).await;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
         "training_run_turn" => {
-            let req: TrainingRunTurnsIngestRequest = parseBatchPayload(item.payload)?;
+            let mut req: TrainingRunTurnsIngestRequest = parseBatchPayload(item.payload)?;
+            req.seen_at = saved_at;
             let resp = companion::ingestTrainingRunTurns(
                 &state.db,
                 state.r2.as_deref(),
@@ -504,6 +556,7 @@ async fn executeBatchItem(
                 req,
             )
             .await?;
+            noteSignature(&state.db, SignedRecord::Run, &resp, authenticated.installation.is_some()).await;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
         "race_replay" => {
@@ -516,6 +569,7 @@ async fn executeBatchItem(
                 req,
             )
             .await?;
+            noteSignature(&state.db, SignedRecord::Replay, &resp, authenticated.installation.is_some()).await;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
         "loh_result" => {
@@ -573,7 +627,10 @@ fn guardAndDeserialize<T: DeserializeOwned>(
 ) -> Result<T> {
     integrityGuard(&state.signing, headers, body)?;
     let decoded = decodeRequestBody(headers, body)?;
-    let value = noAuthLeakGuard(&decoded)?;
+    deserialize(noAuthLeakGuard(&decoded)?)
+}
+
+fn deserialize<T: DeserializeOwned>(value: serde_json::Value) -> Result<T> {
     serde_json::from_value(value).map_err(|e| AppError::BadRequest(format!("Invalid JSON: {e}")))
 }
 
@@ -833,6 +890,7 @@ mod tests {
             r2: None,
             signing: SigningConfig::default(),
             crash_webhook_url: None,
+            signed_from: None,
         }
     }
 
@@ -865,6 +923,7 @@ mod tests {
         let state = testState();
         let user = AuthenticatedUser {
             user_id: Uuid::nil(),
+            installation: None,
         };
 
         let empty_err = batch(
@@ -915,6 +974,46 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Unknown batch item type"));
+    }
+
+    #[tokio::test]
+    async fn aChangedUploadDoesNotHoldBackTheOthers() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let upload = |sent: &str| {
+            let (id, signed_at) = (Uuid::new_v4(), Utc::now().timestamp());
+            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest("{}"));
+            let message = format!("umamoe-upload-v1\n{id}\nnew_type\n123\n{signed_at}\n{hash}");
+            let signature = ed25519_dalek::Signer::sign(&key, message.as_bytes()).to_bytes();
+            format!(
+                r#"{{"id":"{id}","type":"new_type","account_id":"123","signed_at":{signed_at},"signature":"{}","payload":{sent}}}"#,
+                hex::encode(signature)
+            )
+        };
+        let body = format!(
+            r#"{{"items":[{},{},{{"type":"new_type","payload":{{}}}}]}}"#,
+            upload(r#"{"fans":1}"#),
+            upload("{}")
+        );
+        let user = AuthenticatedUser {
+            user_id: Uuid::nil(),
+            installation: Some(*key.verifying_key().as_bytes()),
+        };
+        let Json(response) = batch(
+            State(testState()),
+            Query(CompanionQueryParams::default()),
+            HeaderMap::new(),
+            user,
+            Bytes::from(body),
+        )
+        .await
+        .unwrap();
+        let results: Vec<_> = response
+            .results
+            .iter()
+            .map(|result| (result.status, result.code))
+            .collect();
+        let changed = (403, Some("companion_upload_changed"));
+        assert_eq!(results, [changed, (400, None), changed]);
     }
 
     #[tokio::test]

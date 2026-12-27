@@ -70,12 +70,21 @@ async fn main() {
         info!("INGEST_SIGNING_REQUIRED is false; companion HMAC signing check disabled (dev mode)");
     }
 
+    let signed_from = std::env::var("COMPANION_SIGNED_FROM").ok();
+    let signed_from = http::auth::signedFrom(signed_from.as_deref())
+        .expect("COMPANION_SIGNED_FROM must be a time like 2027-01-10T00:00:00Z");
+    match signed_from {
+        Some(from) => info!("Only uploads signed by Umapyon are taken from {from}"),
+        None => info!("COMPANION_SIGNED_FROM is not set; older versions of Umapyon can upload"),
+    }
+
     let state = AppState {
         db,
         auth_backend,
         r2,
         signing,
         crash_webhook_url,
+        signed_from,
     };
 
     let app = http::createRouter(state);

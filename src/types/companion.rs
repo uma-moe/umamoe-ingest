@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
@@ -126,6 +127,13 @@ pub struct CompanionIngestResponse {
     pub r2_prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r2_turns_prefix: Option<String>,
+}
+
+/// Records that keep whether they came from signed uploads only.
+#[derive(Debug, Clone, Copy)]
+pub enum SignedRecord {
+    Run,
+    Replay,
 }
 
 #[derive(Debug, Serialize)]
@@ -362,6 +370,9 @@ pub struct TrainingRunTurnsIngestRequest {
     pub payload: Option<serde_json::Value>,
     #[serde(default)]
     pub turns: Vec<TrainingTurnInput>,
+    /// When Umapyon saw the turn. Without a signature, the time we got it counts.
+    #[serde(skip)]
+    pub seen_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -698,6 +709,26 @@ pub struct EventRecordIngestRequest {
 #[derive(Debug, Deserialize)]
 pub struct BatchIngestRequest {
     pub items: Vec<BatchIngestItem>,
+}
+
+/// The signed parts of a batch, with every payload exactly as it was sent.
+#[derive(Debug, Deserialize)]
+pub struct SignedBatch<'a> {
+    #[serde(borrow)]
+    pub items: Vec<SignedUpload<'a>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SignedUpload<'a> {
+    pub id: Option<Uuid>,
+    pub account_id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// When Umapyon saved it, in seconds.
+    pub signed_at: Option<i64>,
+    pub signature: Option<String>,
+    #[serde(borrow)]
+    pub payload: &'a RawValue,
 }
 
 #[derive(Debug, Deserialize)]

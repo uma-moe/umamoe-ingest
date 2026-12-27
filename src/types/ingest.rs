@@ -133,6 +133,10 @@ pub enum AppError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    /// One upload of a batch that Umapyon must not try again as it is.
+    #[error("Upload refused: {code}")]
+    UploadRefused { code: &'static str, message: String },
+
     #[error("Account not linked: {message}")]
     AccountNotLinked {
         message: String,

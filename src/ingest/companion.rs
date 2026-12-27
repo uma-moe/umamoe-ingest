@@ -4,7 +4,11 @@ use chrono::{DateTime, Timelike, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::ingest::{isSyncEnabled, lockAccountIngest, resolveAccountId, AppError, Result};
+use crate::ingest::{
+    isSyncEnabled, lockAccountIngest, race_check, resolveAccountId,
+    run_check::{self, RunResult},
+    AppError, Result,
+};
 use crate::r2::{gzipBytes, R2Client};
 use crate::types::companion::{
     AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
@@ -1985,6 +1989,27 @@ pub async fn ingestTrainingRunTurns(
         }
     }
 
+    let is_finished = existing.as_ref().is_some_and(|e| e.status == "completed");
+    let log = run_check::load(db, &account_id, req.run_id).await;
+    if let Some(ref ex) = existing {
+        run_check::closeTurns(&mut turns, log.as_ref(), &ex.saved_turns, is_finished);
+        if turns.is_empty() {
+            return Ok(CompanionIngestResponse {
+                status: "ok",
+                skipped: false,
+                reason: None,
+                inserted: 0,
+                updated: 0,
+                deleted: 0,
+                total: i64::from(ex.turn_count),
+                id: Some(req.run_id),
+                r2_key: ex.r2_key.clone(),
+                r2_prefix: ex.r2_prefix.clone(),
+                r2_turns_prefix: ex.r2_turns_prefix.clone(),
+            });
+        }
+    }
+
     let now = Utc::now();
     let started_at = req.started_at.unwrap_or(now);
     let month_bucket = started_at.format("%Y-%m").to_string();
@@ -2224,6 +2249,11 @@ pub async fn ingestTrainingRunTurns(
         }
     };
 
+    if !is_finished {
+        let build = (req.card_id, deck_card_ids.as_slice());
+        run_check::noteTurns(db, req.run_id, log, &turns, build, req.seen_at.unwrap_or(now)).await;
+    }
+
     Ok(CompanionIngestResponse {
         status: "ok",
         skipped: false,
@@ -2299,6 +2329,10 @@ pub async fn ingestTrainingRun(
         }
     }
 
+    let log = match req.run_mode {
+        RunMode::Manual => run_check::load(db, &account_id, run_id).await,
+        RunMode::Independent => None,
+    };
     let now = Utc::now();
     let completed_at = req.completed_at.unwrap_or(now);
     let folder_ts = req.started_at.unwrap_or(completed_at);
@@ -2337,7 +2371,10 @@ pub async fn ingestTrainingRun(
             let mut extracted_turns = BTreeSet::new();
 
             if let Some(turn_log) = req.turn_log.as_ref().filter(|v| !v.is_null()) {
-                let turns = extractTurnItemsFromTurnLog(turn_log);
+                let mut turns = extractTurnItemsFromTurnLog(turn_log);
+                if let Some(ref ex) = existing {
+                    run_check::closeTurns(&mut turns, log.as_ref(), &ex.saved_turns, true);
+                }
                 for entry in &turns {
                     extracted_turns.insert(entry.turn);
                     let key = runTurnKey(&turns_prefix, entry.turn);
@@ -2780,6 +2817,26 @@ pub async fn ingestTrainingRun(
         }
     };
 
+    if status == "completed" && matches!(outcome, TrainingRunDbOutcome::Written { .. }) {
+        let result = RunResult {
+            stats: [
+                stats.speed,
+                stats.stamina,
+                stats.power,
+                stats.guts,
+                stats.wit,
+            ]
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|stats| stats.try_into().ok())
+            .map(|stats: [i16; 5]| stats.map(i32::from)),
+            rating: req.rank_score,
+            card_id: req.card_id,
+            deck: deck_card_ids,
+        };
+        run_check::noteResult(db, run_id, log, &result).await;
+    }
+
     match outcome {
         TrainingRunDbOutcome::IgnoredCompleted(ex) => Ok(CompanionIngestResponse {
             status: "ok",
@@ -2965,19 +3022,20 @@ pub async fn ingestRaceReplay(
         return Ok(skippedResponse("replays"));
     }
 
-    let replay_id = req.replay_id.unwrap_or_else(Uuid::new_v4);
-    if let Some((existing_account, existing_r2_key)) = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT account_id, r2_key FROM race_replays WHERE replay_id = $1",
+    let sent_id = req.replay_id.unwrap_or_else(Uuid::new_v4);
+    let own_id = race_check::ownReplayId(sent_id, &account_id);
+    let existing: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT replay_id, account_id, r2_key FROM race_replays WHERE replay_id IN ($1, $2)",
     )
-    .bind(replay_id)
-    .fetch_optional(db)
-    .await?
+    .bind(sent_id)
+    .bind(own_id)
+    .fetch_all(db)
+    .await?;
+    let replay_id = if existing.is_empty() { sent_id } else { own_id };
+    if let Some((replay_id, _, existing_r2_key)) = existing
+        .into_iter()
+        .find(|(_, existing_account, _)| *existing_account == account_id)
     {
-        if existing_account != account_id {
-            return Err(AppError::BadRequest(
-                "replay_id already exists for another account".into(),
-            ));
-        }
         return Ok(CompanionIngestResponse {
             status: "ok",
             skipped: false,
@@ -3113,6 +3171,23 @@ pub async fn ingestRaceReplay(
             return Err(err);
         }
     };
+    if inserted == 0 {
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT account_id FROM race_replays WHERE replay_id = $1")
+                .bind(replay_id)
+                .fetch_optional(db)
+                .await?;
+        if owner.is_some_and(|owner| owner != account_id) {
+            // Someone else in the room was faster by a moment. The next try finds their row.
+            if let (Some(client), Some(key)) = (r2, r2_key.as_deref()) {
+                let _ = client.deleteObject(client.replaysBucket(), key).await;
+            }
+            return Err(AppError::ServiceUnavailable(
+                "This race is being stored right now".into(),
+            ));
+        }
+    }
+    race_check::noteRace(db, &account_id, replay_id, &req.replay_payload).await;
 
     Ok(CompanionIngestResponse {
         status: "ok",
