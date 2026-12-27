@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use uuid::Uuid;
 
 use super::{
     headers, AuthBackend, AuthRequestContext as RequestContext, BrowserProofRequest,
-    VerifyInternalResponse, AUTHORIZATION_HEADER, BROWSER_PROOF_HEADER, COMPANION_TOKEN_HEADER,
-    DEFAULT_BACKEND_INTERNAL_BASE, MAX_BODY_PREVIEW_CHARS,
+    VerifyInternalResponse, AUTHORIZATION_HEADER, BROWSER_PROOF_HEADER, COMPANION_PROOF_HEADERS,
+    COMPANION_TOKEN_HEADER, DEFAULT_BACKEND_INTERNAL_BASE, MAX_BODY_PREVIEW_CHARS,
 };
 
 impl AuthBackend {
@@ -52,6 +52,24 @@ impl AuthBackend {
             .post(format!("{}/api/auth/verify/internal", self.base_url))
             .header(COMPANION_TOKEN_HEADER, companion_token)
             .json(&context);
+
+        verifyResponse(request.send().await?).await
+    }
+
+    pub(super) async fn verifyInstallation(
+        &self,
+        context: RequestContext,
+        headers: &HeaderMap,
+    ) -> anyhow::Result<VerifyInternalResponse> {
+        let mut request = self
+            .client
+            .post(format!("{}/api/auth/verify/internal", self.base_url))
+            .json(&context);
+        for name in COMPANION_PROOF_HEADERS {
+            if let Some(value) = headers.get(name) {
+                request = request.header(name, value);
+            }
+        }
 
         verifyResponse(request.send().await?).await
     }

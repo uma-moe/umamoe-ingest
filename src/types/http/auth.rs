@@ -13,18 +13,23 @@ pub struct AuthBackend {
 #[derive(Debug, Clone)]
 pub struct AuthContext {
     pub user_id: Option<Uuid>,
+    /// The request was signed by a companion installation.
+    pub signed: bool,
 }
 
 /// Extractor for handlers that need an authenticated backend user.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
     pub user_id: Uuid,
+    pub signed: bool,
 }
 
 #[derive(Debug)]
 pub struct AuthRejection {
     message: String,
     status: StatusCode,
+    /// What the companion acts on. The message is for people.
+    code: Option<&'static str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +77,20 @@ pub const BROWSER_PROOF_HEADER: &str = "X-Browser-Proof";
 pub const BROWSER_PROOF_TTL_HEADER: &str = "X-Browser-Proof-TTL";
 pub const BROWSER_PROOF_SOURCE_HEADER: &str = "X-Browser-Proof-Source";
 pub const COMPANION_TOKEN_HEADER: &str = "X-Companion-Token";
+pub const COMPANION_KEY_HEADER: &str = "X-Companion-Key";
+pub const COMPANION_BODY_HASH_HEADER: &str = "X-Companion-Body-SHA256";
+pub const COMPANION_SERVER_CHECK_HEADER: &str = "X-Companion-Server-Verified";
+/// Everything a companion installation signs, and the signature. The backend checks it.
+const COMPANION_PROOF_HEADERS: [&str; 5] = [
+    COMPANION_KEY_HEADER,
+    "X-Companion-Proof",
+    "X-Companion-Timestamp",
+    COMPANION_BODY_HASH_HEADER,
+    COMPANION_SERVER_CHECK_HEADER,
+];
+const OFFICIAL_SERVER: &str = "official";
+/// The only refusal a companion can fix by itself, with the server's time in the answer.
+const COMPANION_CLOCK_OFF: &str = "companion_clock_off";
 pub const API_KEY_HEADER: &str = "X-API-Key";
 pub const API_TOKEN_HEADER: &str = "X-API-Token";
 pub const AUTHORIZATION_HEADER: &str = "Authorization";

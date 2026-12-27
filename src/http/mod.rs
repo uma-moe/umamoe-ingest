@@ -151,6 +151,7 @@ mod tests {
                 let params = Query(ingest::VeteranListParams::default());
                 let user = auth::AuthenticatedUser {
                     user_id: Uuid::nil(),
+                    signed: false,
                 };
                 let result = if append {
                     ingest::veteranAppend(

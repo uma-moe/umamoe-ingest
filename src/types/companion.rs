@@ -128,6 +128,13 @@ pub struct CompanionIngestResponse {
     pub r2_turns_prefix: Option<String>,
 }
 
+/// Records that keep whether they came from signed uploads only.
+#[derive(Debug, Clone, Copy)]
+pub enum SignedRecord {
+    Run,
+    Replay,
+}
+
 #[derive(Debug, Serialize)]
 pub struct HeartbeatResponse {
     pub account_id: String,

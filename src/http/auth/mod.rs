@@ -13,6 +13,7 @@ use super::AppState;
 
 mod backend;
 mod headers;
+mod installation;
 
 // Keep declarations under types/ without exposing private authentication fields.
 include!("../../types/http/auth.rs");
@@ -24,6 +25,7 @@ impl AuthRejection {
         Self {
             message: message.into(),
             status: StatusCode::UNAUTHORIZED,
+            code: None,
         }
     }
 
@@ -31,6 +33,7 @@ impl AuthRejection {
         Self {
             message: message.into(),
             status: StatusCode::FORBIDDEN,
+            code: None,
         }
     }
 
@@ -38,14 +41,26 @@ impl AuthRejection {
         Self {
             message: message.into(),
             status: StatusCode::BAD_GATEWAY,
+            code: None,
         }
+    }
+
+    fn withCode(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
     }
 }
 
 impl IntoResponse for AuthRejection {
     fn into_response(self) -> Response {
-        let body = Json(json!({ "error": self.message, "status": self.status.as_u16() }));
-        (self.status, body).into_response()
+        let mut body = json!({ "error": self.message, "status": self.status.as_u16() });
+        if let Some(code) = self.code {
+            body["code"] = json!(code);
+        }
+        if self.code == Some(COMPANION_CLOCK_OFF) {
+            body["server_time"] = json!(chrono::Utc::now().timestamp());
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -66,7 +81,10 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             AuthRejection::forbidden("Authenticated credential did not identify a user")
         })?;
 
-        Ok(Self { user_id })
+        Ok(Self {
+            user_id,
+            signed: context.signed,
+        })
     }
 }
 
@@ -85,7 +103,10 @@ pub async fn requireAuth(
     {
         AuthDecision::Allow(context) => {
             request.extensions_mut().insert(context);
-            next.run(request).await
+            match installation::bindBody(request).await {
+                Ok(request) => next.run(request).await,
+                Err(rejection) => rejection.into_response(),
+            }
         }
         AuthDecision::Bootstrap(headers) => {
             let mut response = next.run(request).await;
@@ -107,7 +128,12 @@ async fn authorizeRequest(
     let context = buildContext(method, uri, headers);
     logAuthRequest(&context, headers);
 
+    if installation::isSigned(headers) {
+        return installation::authorize(backend, context, headers).await;
+    }
+
     if let Some(companion_token) = headers::extractCompanionToken(headers) {
+        installation::logServerCheck(headers);
         tracing::info!(
             method = %context.method,
             path = %context.path,
@@ -129,7 +155,10 @@ async fn authorizeRequest(
                         "Backend accepted companion session without user_id"
                     );
                 }
-                AuthDecision::Allow(AuthContext { user_id })
+                AuthDecision::Allow(AuthContext {
+                    user_id,
+                    signed: false,
+                })
             }
             Ok(response) => {
                 tracing::warn!(
@@ -182,7 +211,10 @@ async fn authorizeRequest(
                         "Backend accepted bearer token without user_id"
                     );
                 }
-                AuthDecision::Allow(AuthContext { user_id })
+                AuthDecision::Allow(AuthContext {
+                    user_id,
+                    signed: false,
+                })
             }
             Ok(response) => {
                 tracing::warn!(
@@ -227,6 +259,7 @@ async fn authorizeRequest(
         {
             Ok(response) if response.valid => AuthDecision::Allow(AuthContext {
                 user_id: response.userId(),
+                signed: false,
             }),
             Ok(response) => {
                 tracing::warn!(
@@ -262,6 +295,7 @@ async fn authorizeRequest(
             {
                 AuthDecision::Allow(AuthContext {
                     user_id: response.userId(),
+                    signed: false,
                 })
             }
             Ok(response) => {

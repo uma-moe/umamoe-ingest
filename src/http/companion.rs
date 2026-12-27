@@ -10,14 +10,16 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::ingest::{self, companion, AppError, Result, VeteranCharacter};
+use crate::ingest::{
+    self, companion, signature::noteSignature, AppError, Result, VeteranCharacter,
+};
 use crate::r2::gzipBytes;
 use crate::types::companion::{
     AchievementsIngestRequest, BatchIngestItem, BatchIngestItemResult, BatchIngestRequest,
     BatchIngestResponse, CmCharaStatsIngestRequest, CmResultIngestRequest, CompanionIngestResponse,
     CrashReportIngestRequest, CrashReportIngestResponse, EconomyIngestRequest,
     EventRecordIngestRequest, GachaPullsIngestRequest, HeartbeatResponse, LohRankingsIngestRequest,
-    LohResultIngestRequest, ProfileIngestRequest, RaceReplayIngestRequest,
+    LohResultIngestRequest, ProfileIngestRequest, RaceReplayIngestRequest, SignedRecord,
     SupportRosterIngestRequest, TraineesIngestRequest, TrainingRunIngestRequest,
     TrainingRunTurnsIngestRequest, TtCutoffIngestRequest, MAX_BATCH_ITEMS,
     MAX_CRASH_LOG_TAIL_BYTES, MAX_CRASH_REPORT_BYTES, MAX_CRASH_SUMMARY_BYTES,
@@ -148,15 +150,22 @@ pub async fn trainingRun(
     body: Bytes,
 ) -> Result<Json<CompanionIngestResponse>> {
     let req: TrainingRunIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
-    companion::ingestTrainingRun(
+    let response = companion::ingestTrainingRun(
         &state.db,
         state.r2.as_deref(),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
     )
-    .await
-    .map(Json)
+    .await?;
+    noteSignature(
+        &state.db,
+        SignedRecord::Run,
+        &response,
+        authenticated.signed,
+    )
+    .await;
+    Ok(Json(response))
 }
 
 pub async fn trainingRunTurn(
@@ -167,15 +176,22 @@ pub async fn trainingRunTurn(
     body: Bytes,
 ) -> Result<Json<CompanionIngestResponse>> {
     let req: TrainingRunTurnsIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
-    companion::ingestTrainingRunTurns(
+    let response = companion::ingestTrainingRunTurns(
         &state.db,
         state.r2.as_deref(),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
     )
-    .await
-    .map(Json)
+    .await?;
+    noteSignature(
+        &state.db,
+        SignedRecord::Run,
+        &response,
+        authenticated.signed,
+    )
+    .await;
+    Ok(Json(response))
 }
 
 pub async fn raceReplay(
@@ -186,15 +202,22 @@ pub async fn raceReplay(
     body: Bytes,
 ) -> Result<Json<CompanionIngestResponse>> {
     let req: RaceReplayIngestRequest = guardAndDeserialize(&state, &headers, &body)?;
-    companion::ingestRaceReplay(
+    let response = companion::ingestRaceReplay(
         &state.db,
         state.r2.as_deref(),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
     )
-    .await
-    .map(Json)
+    .await?;
+    noteSignature(
+        &state.db,
+        SignedRecord::Replay,
+        &response,
+        authenticated.signed,
+    )
+    .await;
+    Ok(Json(response))
 }
 
 pub async fn heartbeat(
@@ -376,7 +399,7 @@ pub async fn batch(
         let item_account_id = item.account_id.clone();
         let account_override = item_account_id.as_deref().or(params.account_id.as_deref());
 
-        match executeBatchItem(&state, authenticated.user_id, account_override, item).await {
+        match executeBatchItem(&state, &authenticated, account_override, item).await {
             Ok((is_skipped, response)) => {
                 if is_skipped {
                     skipped += 1;
@@ -442,10 +465,11 @@ fn parseBatchPayload<T: DeserializeOwned>(payload: serde_json::Value) -> Result<
 
 async fn executeBatchItem(
     state: &AppState,
-    user_id: uuid::Uuid,
+    authenticated: &AuthenticatedUser,
     account_id: Option<&str>,
     item: BatchIngestItem,
 ) -> Result<(bool, serde_json::Value)> {
+    let user_id = authenticated.user_id;
     match item.kind.as_str() {
         "profile" => {
             let req: ProfileIngestRequest = parseBatchPayload(item.payload)?;
@@ -492,6 +516,7 @@ async fn executeBatchItem(
                 req,
             )
             .await?;
+            noteSignature(&state.db, SignedRecord::Run, &resp, authenticated.signed).await;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
         "training_run_turn" => {
@@ -504,6 +529,7 @@ async fn executeBatchItem(
                 req,
             )
             .await?;
+            noteSignature(&state.db, SignedRecord::Run, &resp, authenticated.signed).await;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
         "race_replay" => {
@@ -516,6 +542,7 @@ async fn executeBatchItem(
                 req,
             )
             .await?;
+            noteSignature(&state.db, SignedRecord::Replay, &resp, authenticated.signed).await;
             Ok((resp.skipped, serializeBatchOk(&resp)?))
         }
         "loh_result" => {
@@ -865,6 +892,7 @@ mod tests {
         let state = testState();
         let user = AuthenticatedUser {
             user_id: Uuid::nil(),
+            signed: false,
         };
 
         let empty_err = batch(
