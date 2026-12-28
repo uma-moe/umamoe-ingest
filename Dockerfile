@@ -23,7 +23,7 @@ RUN --mount=type=cache,id=umamoe-ingest-registry,target=/usr/local/cargo/registr
     --mount=type=cache,id=umamoe-ingest-target,target=/app/target,sharing=locked \
     find src -type f -exec touch {} + \
     && cargo build --release --locked \
-    && install -D -t /app/bin target/release/umamoe-ingest
+    && install -D -t /app/bin target/release/umamoe-ingest target/release/check-run-logs
 
 FROM debian:bookworm-slim AS runtime
 
@@ -32,7 +32,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin appuser
 
-COPY --from=builder /app/bin/umamoe-ingest /usr/local/bin/umamoe-ingest
+COPY --from=builder /app/bin/ /usr/local/bin/
 
 ENV HOST=0.0.0.0 \
     PORT=3003

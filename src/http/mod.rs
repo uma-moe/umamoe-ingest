@@ -82,6 +82,7 @@ mod tests {
             r2: None,
             signing: SigningConfig::default(),
             crash_webhook_url: None,
+            signed_from: None,
         };
         let app = createRouter(state.clone());
         let response = app
@@ -151,6 +152,7 @@ mod tests {
                 let params = Query(ingest::VeteranListParams::default());
                 let user = auth::AuthenticatedUser {
                     user_id: Uuid::nil(),
+                    installation: None,
                 };
                 let result = if append {
                     ingest::veteranAppend(

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::{http::auth::AuthBackend, r2::R2Client, types::companion::SigningConfig};
@@ -14,6 +15,8 @@ pub struct AppState {
     pub r2: Option<Arc<R2Client>>,
     pub signing: SigningConfig,
     pub crash_webhook_url: Option<String>,
+    /// From this time on, only uploads signed by Umapyon are taken.
+    pub signed_from: Option<DateTime<Utc>>,
 }
 
 /// Optional query parameters for the ingest endpoint.

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 pub(crate) const MAX_ROSTER_CARDS: usize = 2000;
@@ -333,6 +334,9 @@ pub struct TrainingRunIngestRequest {
     pub turn_log: Option<serde_json::Value>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    /// Whether Umapyon signed this upload. The sender cannot claim it.
+    #[serde(skip)]
+    pub is_signed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -362,6 +366,12 @@ pub struct TrainingRunTurnsIngestRequest {
     pub payload: Option<serde_json::Value>,
     #[serde(default)]
     pub turns: Vec<TrainingTurnInput>,
+    /// When Umapyon saw the turn. Without a signature, the time we got it counts.
+    #[serde(skip)]
+    pub seen_at: Option<DateTime<Utc>>,
+    /// Whether Umapyon signed this upload. The sender cannot claim it.
+    #[serde(skip)]
+    pub is_signed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,6 +395,9 @@ pub struct RaceReplayIngestRequest {
     pub summary: serde_json::Value,
     pub replay_payload: serde_json::Value,
     pub recorded_at: Option<DateTime<Utc>>,
+    /// Whether Umapyon signed this upload. The sender cannot claim it.
+    #[serde(skip)]
+    pub is_signed: bool,
 }
 
 fn defaultRaceKind() -> String {
@@ -698,6 +711,26 @@ pub struct EventRecordIngestRequest {
 #[derive(Debug, Deserialize)]
 pub struct BatchIngestRequest {
     pub items: Vec<BatchIngestItem>,
+}
+
+/// The signed parts of a batch, with every payload exactly as it was sent.
+#[derive(Debug, Deserialize)]
+pub struct SignedBatch<'a> {
+    #[serde(borrow)]
+    pub items: Vec<SignedUpload<'a>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SignedUpload<'a> {
+    pub id: Option<Uuid>,
+    pub account_id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// When Umapyon saved it, in seconds.
+    pub signed_at: Option<i64>,
+    pub signature: Option<String>,
+    #[serde(borrow)]
+    pub payload: &'a RawValue,
 }
 
 #[derive(Debug, Deserialize)]

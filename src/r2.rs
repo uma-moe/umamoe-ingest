@@ -62,6 +62,14 @@ impl R2Client {
         Some(Self { http, config })
     }
 
+    #[cfg(test)]
+    pub(crate) fn forTests(config: R2Config) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            config,
+        }
+    }
+
     pub fn runsBucket(&self) -> &str {
         &self.config.runs_bucket
     }
@@ -115,6 +123,25 @@ impl R2Client {
         }
 
         Ok(())
+    }
+
+    pub async fn getObject(&self, bucket: &str, key: &str) -> Result<Option<Vec<u8>>, R2Error> {
+        let canonical_uri = buildCanonicalUri(bucket, key);
+        let url = format!("{}{}", self.config.endpoint, canonical_uri);
+        let headers = self.signedHeaders(Method::GET.as_str(), &canonical_uri, &[], Utc::now())?;
+
+        let resp = self.http.get(&url).headers(headers).send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(R2Error::Upstream {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(Some(resp.bytes().await?.to_vec()))
     }
 
     pub async fn deleteObject(&self, bucket: &str, key: &str) -> Result<(), R2Error> {
