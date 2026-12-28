@@ -71,21 +71,20 @@ fn skillGrades() -> &'static HashMap<i32, SkillGrade> {
         .get_or_init(|| serde_json::from_str(SKILL_GRADES).expect("the bundled skill list parses"))
 }
 
-/// The best aptitude of each kind counts, for example "sprint/mile/front".
+/// The best aptitude of each kind counts, for example "sprint/mile/front". Turf and dirt change
+/// nothing: real veterans have the full rating of a dirt skill with every aptitude.
 fn roleFactor(trainee: &Value, role: &str) -> f32 {
-    let mut best: [Option<f32>; 3] = [None; 3];
+    let mut best: [Option<f32>; 2] = [None; 2];
     for part in role.split('/') {
         let (kind, key) = match part {
-            "turf" => (0, "proper_ground_turf"),
-            "dirt" => (0, "proper_ground_dirt"),
-            "sprint" => (1, "proper_distance_short"),
-            "mile" => (1, "proper_distance_mile"),
-            "medium" => (1, "proper_distance_middle"),
-            "long" => (1, "proper_distance_long"),
-            "front" => (2, "proper_running_style_nige"),
-            "pace" => (2, "proper_running_style_senko"),
-            "late" => (2, "proper_running_style_sashi"),
-            "end" => (2, "proper_running_style_oikomi"),
+            "sprint" => (0, "proper_distance_short"),
+            "mile" => (0, "proper_distance_mile"),
+            "medium" => (0, "proper_distance_middle"),
+            "long" => (0, "proper_distance_long"),
+            "front" => (1, "proper_running_style_nige"),
+            "pace" => (1, "proper_running_style_senko"),
+            "late" => (1, "proper_running_style_sashi"),
+            "end" => (1, "proper_running_style_oikomi"),
             _ => continue,
         };
         let factor = match trainee.get(key).and_then(Value::as_i64) {
@@ -170,13 +169,30 @@ mod tests {
                 "{rating} is not in {range:?}"
             );
         }
+    }
 
-        // All skills of the first one are in our list, so its rating comes out exactly.
-        let veteran = &veterans[0];
-        let stats = ["speed", "stamina", "power", "guts", "wiz"]
-            .map(|key| veteran[key].as_i64().unwrap() as i32);
-        let range = ratingRange(veteran, stats).unwrap();
-        assert_eq!(range.most - MAX_EVOLUTION_RATING, 17_508);
+    /// The list has every skill of these veterans, so their ratings come out exactly.
+    #[test]
+    fn knownSkillsGiveTheExactRating() {
+        let veterans: Value = serde_json::from_str(include_str!("veterans.json")).unwrap();
+        for veteran in veterans.as_array().unwrap() {
+            let stats = ["speed", "stamina", "power", "guts", "wiz"]
+                .map(|key| veteran[key].as_i64().unwrap() as i32);
+            let range = ratingRange(veteran, stats).unwrap();
+            let rating = veteran["rank_score"].as_i64().unwrap() as i32;
+            assert_eq!(range.most - MAX_EVOLUTION_RATING, rating);
+        }
+    }
+
+    #[test]
+    fn groundAptitudeDoesNotChangeASkill() {
+        // Top Pick is a dirt skill worth 217.
+        for dirt in 1..=8 {
+            let trainee = serde_json::json!({
+                "proper_ground_dirt": dirt, "skill_array": [{"skill_id": 201672, "level": 1}],
+            });
+            assert_eq!(ratingRange(&trainee, [0; 5]).unwrap().least, 217);
+        }
     }
 
     #[test]

@@ -62,6 +62,14 @@ impl R2Client {
         Some(Self { http, config })
     }
 
+    #[cfg(test)]
+    pub(crate) fn forTests(config: R2Config) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            config,
+        }
+    }
+
     pub fn runsBucket(&self) -> &str {
         &self.config.runs_bucket
     }

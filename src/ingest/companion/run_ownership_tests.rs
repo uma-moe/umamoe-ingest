@@ -1,7 +1,9 @@
-use super::{fetchExistingRunState, ingestTrainingRun};
+use super::{fetchExistingRunState, ingestRaceReplay, ingestTrainingRun, ingestTrainingRunTurns};
+use crate::r2::{R2Client, R2Config};
 use crate::types::companion::TrainingRunIngestRequest;
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 fn request(run_id: Uuid, status: &str, fans: i64) -> TrainingRunIngestRequest {
@@ -12,9 +14,7 @@ fn request(run_id: Uuid, status: &str, fans: i64) -> TrainingRunIngestRequest {
     .unwrap()
 }
 
-#[tokio::test]
-#[ignore = "uses temporary tables in a local PostgreSQL database"]
-async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
+async fn openDb() -> anyhow::Result<PgPool> {
     let connection: PgConnectOptions = std::env::var("ACCOUNT_TEST_DATABASE_URL")?.parse()?;
     anyhow::ensure!(matches!(
         connection.get_host(),
@@ -27,7 +27,9 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
         .await?;
     sqlx::raw_sql(
         "CREATE TEMP TABLE linked_accounts(account_id text, user_id uuid, verification_status text);
-         CREATE TEMP TABLE companion_sync_prefs(account_id text, sync_training_runs boolean);
+         CREATE TEMP TABLE companion_sync_prefs(
+             account_id text, sync_training_runs boolean, sync_replays boolean
+         );
          CREATE TEMP TABLE training_runs (
              run_id uuid PRIMARY KEY, account_id varchar, trained_chara_id bigint, card_id int,
              scenario_id int, region varchar, run_mode varchar, status varchar,
@@ -40,12 +42,25 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
              parents jsonb, sparks jsonb, summary_metrics jsonb, compaction_due timestamptz,
              visibility varchar, share_scope varchar, redact_trainer boolean,
              rollup_counted boolean, started_at timestamptz, completed_at timestamptz,
-             updated_at timestamptz
+             updated_at timestamptz, signed boolean NOT NULL DEFAULT FALSE
+         );
+         CREATE TEMP TABLE race_replays (
+             replay_id uuid PRIMARY KEY, account_id varchar, race_kind varchar, race_id bigint,
+             cm_id int, round_no smallint, race_num smallint, room_id bigint, course_id int,
+             random_seed int, setup_json jsonb, sim_status varchar, r2_key text,
+             r2_size_bytes bigint, summary jsonb, visibility varchar, redact_trainer boolean,
+             recorded_at timestamptz, signed boolean NOT NULL DEFAULT FALSE
          );",
     )
     .execute(&db)
     .await?;
+    Ok(db)
+}
 
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
+    let db = openDb().await?;
     let owner = Uuid::new_v4();
     let stranger = Uuid::new_v4();
     sqlx::query(
@@ -99,4 +114,96 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+/// Storage that takes everything.
+async fn openStorage() -> anyhow::Result<R2Client> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    tokio::spawn(
+        async move { axum::serve(listener, axum::Router::new().fallback(|| async {})).await },
+    );
+    Ok(R2Client::forTests(R2Config {
+        endpoint: format!("http://{host}"),
+        host,
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        runs_bucket: "runs".into(),
+        replays_bucket: "replays".into(),
+        crashes_bucket: "crashes".into(),
+    }))
+}
+
+/// The backend removes unsigned runs after a while, so the mark has to be stored with the record.
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn onlyRecordsWithoutAnyUnsignedUploadAreSigned() -> anyhow::Result<()> {
+    let (db, storage) = (openDb().await?, openStorage().await?);
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('owner', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+    let isSigned = |table: &'static str, key: &'static str, id: Uuid| {
+        let query = format!("SELECT signed FROM {table} WHERE {key} = $1");
+        let db = &db;
+        async move {
+            sqlx::query_scalar::<_, bool>(&query)
+                .bind(id)
+                .fetch_one(db)
+                .await
+        }
+    };
+
+    for (uploads, expected) in [
+        (vec![true], true),
+        (vec![false], false),
+        (vec![true, true], true),
+        (vec![false, true], false),
+        (vec![true, false, true], false),
+    ] {
+        let (run_id, turns_id) = (Uuid::new_v4(), Uuid::new_v4());
+        for (turn, &is_signed) in uploads.iter().enumerate() {
+            let mut run = request(run_id, "in_progress", 1000);
+            run.is_signed = is_signed;
+            ingestTrainingRun(&db, None, user, None, run).await?;
+
+            let mut turns: crate::types::companion::TrainingRunTurnsIngestRequest =
+                serde_json::from_value(json!({
+                    "run_id": turns_id, "scenario_id": 5, "turn": turn + 1, "payload": {"events": []}
+                }))?;
+            turns.is_signed = is_signed;
+            ingestTrainingRunTurns(&db, Some(&storage), user, None, turns).await?;
+        }
+        for id in [run_id, turns_id] {
+            let signed = isSigned("training_runs", "run_id", id).await?;
+            assert_eq!(signed, expected, "{uploads:?}");
+        }
+    }
+
+    // A stored race never changes, so its first upload decides.
+    for first in [true, false] {
+        let replay_id = Uuid::new_v4();
+        for is_signed in [first, !first] {
+            let mut replay: crate::types::companion::RaceReplayIngestRequest =
+                serde_json::from_value(json!({"replay_id": replay_id, "replay_payload": {}}))?;
+            replay.is_signed = is_signed;
+            ingestRaceReplay(&db, None, user, None, replay).await?;
+        }
+        assert_eq!(
+            isSigned("race_replays", "replay_id", replay_id).await?,
+            first
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nobodyCanClaimASignature() {
+    let run: TrainingRunIngestRequest = serde_json::from_value(json!({
+        "run_id": Uuid::new_v4(), "scenario_id": 5, "run_mode": "manual",
+        "is_signed": true, "signed": true
+    }))
+    .unwrap();
+    assert!(!run.is_signed);
 }

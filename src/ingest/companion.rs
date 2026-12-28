@@ -2115,7 +2115,7 @@ pub async fn ingestTrainingRunTurns(
                 final_stats, deck, deck_card_ids,
                 speed, stamina, power, guts, wit, total_stats,
                 summary_metrics,
-                visibility, share_scope, redact_trainer, rollup_counted, started_at
+                visibility, share_scope, redact_trainer, rollup_counted, started_at, signed
             ) VALUES (
                 $1, $2, $3, $4, $5,
                 'manual', 'in_progress', TRUE, $6, $7, $8,
@@ -2123,7 +2123,7 @@ pub async fn ingestTrainingRunTurns(
                 $13, $14, $15,
                 $16, $17, $18, $19, $20, $21,
                 $22,
-                'private', 'summary_only', FALSE, FALSE, $23
+                'private', 'summary_only', FALSE, FALSE, $23, $24
             )
             ON CONFLICT (run_id) DO UPDATE SET
                 card_id = COALESCE(EXCLUDED.card_id, training_runs.card_id),
@@ -2197,6 +2197,8 @@ pub async fn ingestTrainingRunTurns(
                     WHEN EXCLUDED.summary_metrics <> '{}'::jsonb THEN EXCLUDED.summary_metrics
                     ELSE training_runs.summary_metrics
                 END,
+                -- One unsigned upload is enough to lose the mark, and nothing brings it back.
+                signed = training_runs.signed AND EXCLUDED.signed,
                 updated_at = NOW()
             WHERE training_runs.account_id = EXCLUDED.account_id
             "#,
@@ -2224,6 +2226,7 @@ pub async fn ingestTrainingRunTurns(
         .bind(stats.total)
         .bind(&summary_metrics)
         .bind(started_at)
+        .bind(req.is_signed)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -2646,7 +2649,8 @@ pub async fn ingestTrainingRun(
                 speed, stamina, power, guts, wit, total_stats,
                 blue_stars, pink_stars, talent_level, final_skill_ids,
                 parents, sparks, summary_metrics, compaction_due,
-                visibility, share_scope, redact_trainer, rollup_counted, started_at, completed_at
+                visibility, share_scope, redact_trainer, rollup_counted, started_at, completed_at,
+                signed
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10, $11, $12,
@@ -2655,7 +2659,7 @@ pub async fn ingestTrainingRun(
                 $23, $24, $25, $26, $27, $28,
                 $29, $30, $31, $32,
                 $33, $34, $35, $36,
-                'private', 'summary_only', FALSE, $37, $38, $39
+                'private', 'summary_only', FALSE, $37, $38, $39, $40
             )
             ON CONFLICT (run_id) DO UPDATE SET
                 trained_chara_id = COALESCE(EXCLUDED.trained_chara_id, training_runs.trained_chara_id),
@@ -2717,6 +2721,8 @@ pub async fn ingestTrainingRun(
                 rollup_counted = training_runs.rollup_counted OR EXCLUDED.rollup_counted,
                 started_at = COALESCE(training_runs.started_at, EXCLUDED.started_at),
                 completed_at = EXCLUDED.completed_at,
+                -- One unsigned upload is enough to lose the mark, and nothing brings it back.
+                signed = training_runs.signed AND EXCLUDED.signed,
                 updated_at = NOW()
             WHERE training_runs.account_id = EXCLUDED.account_id
               AND NOT (training_runs.status = 'completed' AND EXCLUDED.status <> 'completed')
@@ -2761,6 +2767,7 @@ pub async fn ingestTrainingRun(
         .bind(next_rollup_counted)
         .bind(req.started_at)
         .bind(completed_at)
+        .bind(req.is_signed)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -3101,8 +3108,8 @@ pub async fn ingestRaceReplay(
                 replay_id, account_id, race_kind, race_id, cm_id,
                 round_no, race_num, room_id, course_id, random_seed,
                 setup_json, sim_status, r2_key, r2_size_bytes,
-                summary, visibility, redact_trainer, recorded_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'private', FALSE, $16)
+                summary, visibility, redact_trainer, recorded_at, signed
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'private', FALSE, $16, $17)
             ON CONFLICT (replay_id) DO NOTHING
             "#,
         )
@@ -3122,6 +3129,7 @@ pub async fn ingestRaceReplay(
         .bind(size)
         .bind(&req.summary)
         .bind(recorded_at)
+        .bind(req.is_signed)
         .execute(&mut *tx)
         .await
         {
@@ -4059,6 +4067,7 @@ mod tests {
             turn_log,
             started_at: None,
             completed_at: None,
+            is_signed: false,
         }
     }
 
@@ -4446,6 +4455,7 @@ mod tests {
                 "race_horse_data_array": [{ "frame_order": 1, "card_id": 100101 }]
             }),
             recorded_at: None,
+            is_signed: false,
         };
         assert!(hasAnyRaceScenario(&req.replay_payload));
         assert_eq!(

@@ -129,13 +129,6 @@ pub struct CompanionIngestResponse {
     pub r2_turns_prefix: Option<String>,
 }
 
-/// Records that keep whether they came from signed uploads only.
-#[derive(Debug, Clone, Copy)]
-pub enum SignedRecord {
-    Run,
-    Replay,
-}
-
 #[derive(Debug, Serialize)]
 pub struct HeartbeatResponse {
     pub account_id: String,
@@ -341,6 +334,9 @@ pub struct TrainingRunIngestRequest {
     pub turn_log: Option<serde_json::Value>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    /// Whether Umapyon signed this upload. The sender cannot claim it.
+    #[serde(skip)]
+    pub is_signed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -373,6 +369,9 @@ pub struct TrainingRunTurnsIngestRequest {
     /// When Umapyon saw the turn. Without a signature, the time we got it counts.
     #[serde(skip)]
     pub seen_at: Option<DateTime<Utc>>,
+    /// Whether Umapyon signed this upload. The sender cannot claim it.
+    #[serde(skip)]
+    pub is_signed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -396,6 +395,9 @@ pub struct RaceReplayIngestRequest {
     pub summary: serde_json::Value,
     pub replay_payload: serde_json::Value,
     pub recorded_at: Option<DateTime<Utc>>,
+    /// Whether Umapyon signed this upload. The sender cannot claim it.
+    #[serde(skip)]
+    pub is_signed: bool,
 }
 
 fn defaultRaceKind() -> String {
