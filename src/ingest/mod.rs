@@ -15,6 +15,7 @@ pub mod economy;
 pub mod rewards;
 pub mod race_check;
 pub mod run_check;
+pub mod run_log;
 pub mod signature;
 
 use character::{hasChanged, parseGameTime};
