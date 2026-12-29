@@ -59,6 +59,64 @@ async fn openDb() -> anyhow::Result<PgPool> {
 
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn aProfileUploadCannotChangeTheFans() -> anyhow::Result<()> {
+    let db = openDb().await?;
+    sqlx::raw_sql(
+        "ALTER TABLE companion_sync_prefs ADD COLUMN sync_profile_live boolean;
+         CREATE TEMP TABLE trainer (
+             account_id varchar PRIMARY KEY, name varchar, comment text, follower_num int,
+             own_follow_num int, fans bigint, rank_score bigint, team_class int,
+             best_team_class int, team_evaluation_point bigint, leader_chara_dress_id int,
+             enable_circle_scout int, last_updated timestamp
+         );
+         INSERT INTO trainer (account_id, name, fans, last_updated)
+         VALUES ('known', 'Old', 1000, '2026-12-01');",
+    )
+    .execute(&db)
+    .await?;
+    let owner = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO linked_accounts VALUES ('known', $1, 'verified'), ('new', $1, 'verified')",
+    )
+    .bind(owner)
+    .execute(&db)
+    .await?;
+
+    for account_id in ["known", "new"] {
+        let upload = json!({
+            "name": "Lars", "fans": 9000, "follower_num": 1, "own_follow_num": 2, "rank_score": 3,
+            "team_class": 4, "best_team_class": 5, "team_evaluation_point": 6,
+            "leader_chara_dress_id": 7, "enable_circle_scout": 8
+        });
+        super::ingestProfile(
+            &db,
+            owner,
+            Some(account_id),
+            serde_json::from_value(upload)?,
+        )
+        .await?;
+    }
+    let stored: Value = sqlx::query_scalar(
+        "SELECT jsonb_agg(jsonb_build_array(
+             account_id, name, fans, follower_num, own_follow_num, rank_score, team_class,
+             best_team_class, team_evaluation_point, leader_chara_dress_id, enable_circle_scout,
+             last_updated = '2026-12-01'
+         ) ORDER BY account_id) FROM trainer",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(
+        stored,
+        json!([
+            ["known", "Lars", 1000, 1, 2, 3, 4, 5, 6, 7, 8, true],
+            ["new", "Lars", null, 1, 2, 3, 4, 5, 6, 7, 8, false]
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
     let db = openDb().await?;
     let owner = Uuid::new_v4();

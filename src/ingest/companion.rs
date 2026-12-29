@@ -687,30 +687,31 @@ pub async fn ingestProfile(
     lockAccountIngest(&mut tx, &account_id).await?;
 
     let fallback_name = req.name.clone().unwrap_or_else(|| "Trainer".to_string());
+    // Fan totals only come from our own bots: they decide who a trainer belongs to, and the fan
+    // rankings use them. An upload leaves last_updated alone, or the bots would read the trainer
+    // less often.
     sqlx::query(
         r#"
         INSERT INTO trainer (
-            account_id, name, comment, follower_num, own_follow_num, fans,
+            account_id, name, comment, follower_num, own_follow_num,
             rank_score, team_class, best_team_class, team_evaluation_point,
             leader_chara_dress_id, enable_circle_scout, last_updated
         ) VALUES (
-            $1, $2, $3, COALESCE($4, 0), $5, $6,
-            $7, $8, $9, COALESCE($10, 0),
-            $11, $12, NOW()
+            $1, $2, $3, COALESCE($4, 0), $5,
+            $6, $7, $8, COALESCE($9, 0),
+            $10, $11, NOW()
         )
         ON CONFLICT (account_id) DO UPDATE SET
-            name = COALESCE($13, trainer.name),
+            name = COALESCE($12, trainer.name),
             comment = COALESCE(EXCLUDED.comment, trainer.comment),
             follower_num = COALESCE($4, trainer.follower_num),
             own_follow_num = COALESCE(EXCLUDED.own_follow_num, trainer.own_follow_num),
-            fans = COALESCE(EXCLUDED.fans, trainer.fans),
             rank_score = COALESCE(EXCLUDED.rank_score, trainer.rank_score),
             team_class = COALESCE(EXCLUDED.team_class, trainer.team_class),
             best_team_class = COALESCE(EXCLUDED.best_team_class, trainer.best_team_class),
-            team_evaluation_point = COALESCE($10, trainer.team_evaluation_point),
+            team_evaluation_point = COALESCE($9, trainer.team_evaluation_point),
             leader_chara_dress_id = COALESCE(EXCLUDED.leader_chara_dress_id, trainer.leader_chara_dress_id),
-            enable_circle_scout = COALESCE(EXCLUDED.enable_circle_scout, trainer.enable_circle_scout),
-            last_updated = NOW()
+            enable_circle_scout = COALESCE(EXCLUDED.enable_circle_scout, trainer.enable_circle_scout)
         "#,
     )
     .bind(&account_id)
@@ -718,7 +719,6 @@ pub async fn ingestProfile(
     .bind(req.comment)
     .bind(req.follower_num)
     .bind(req.own_follow_num)
-    .bind(req.fans)
     .bind(req.rank_score)
     .bind(req.team_class)
     .bind(req.best_team_class)
