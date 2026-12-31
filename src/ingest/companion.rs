@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::ingest::{
-    isSyncEnabled, lockAccountIngest, race_check, replay_setup, resolveAccountId,
+    career_races, isSyncEnabled, lockAccountIngest, race_check, replay_setup, resolveAccountId,
     run_check::{self, RunResult},
     AppError, Result,
 };
@@ -3069,7 +3069,7 @@ const SCENARIO_KEYS: &[&str] = &[
     "<SimDataBase64>k__BackingField",
 ];
 
-fn stripRaceScenarios(value: &mut serde_json::Value) {
+pub(super) fn stripRaceScenarios(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             for key in SCENARIO_KEYS {
@@ -3088,7 +3088,7 @@ fn stripRaceScenarios(value: &mut serde_json::Value) {
     }
 }
 
-fn hasAnyRaceScenario(value: &serde_json::Value) -> bool {
+pub(super) fn hasAnyRaceScenario(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
             if SCENARIO_KEYS.iter().any(|k| {
@@ -3280,10 +3280,24 @@ pub async fn ingestRaceReplay(
     db: &PgPool,
     r2: Option<&R2Client>,
     work_dir: Option<&WorkDir>,
+    career_races_enabled: bool,
     user_id: Uuid,
     requested_account: Option<&str>,
     req: RaceReplayIngestRequest,
 ) -> Result<CompanionIngestResponse> {
+    if req.race_kind.trim().eq_ignore_ascii_case("career") {
+        return career_races::ingestCareerRace(
+            db,
+            r2,
+            work_dir,
+            career_races_enabled,
+            user_id,
+            requested_account,
+            req,
+        )
+        .await;
+    }
+
     if req.replay_payload.is_null() {
         return Err(AppError::BadRequest(
             "replay_payload must not be null".into(),
@@ -4751,6 +4765,9 @@ mod tests {
             replay_id: None,
             race_kind: "cm".into(),
             race_id: Some(600027),
+            run_id: None,
+            region: "global".into(),
+            turn: None,
             cm_id: Some(23),
             round_no: None,
             race_num: None,

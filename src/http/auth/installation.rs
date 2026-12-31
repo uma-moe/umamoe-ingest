@@ -183,6 +183,7 @@ mod tests {
             },
             r2: None,
             work_dir: crate::workdir::WorkDir::disabled(),
+            career_races_enabled: true,
             signing: SigningConfig::default(),
             crash_webhook_url: None,
             signed_from,

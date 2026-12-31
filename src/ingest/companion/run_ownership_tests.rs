@@ -281,7 +281,7 @@ async fn onlyRecordsWithoutAnyUnsignedUploadAreSigned() -> anyhow::Result<()> {
             let mut replay: crate::types::companion::RaceReplayIngestRequest =
                 serde_json::from_value(json!({"replay_id": replay_id, "replay_payload": {}}))?;
             replay.is_signed = is_signed;
-            ingestRaceReplay(&db, None, None, user, None, replay).await?;
+            ingestRaceReplay(&db, None, None, true, user, None, replay).await?;
         }
         assert_eq!(
             isSigned("race_replays", "replay_id", replay_id).await?,
@@ -751,6 +751,7 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
         &db,
         Some(&r2),
         Some(&work_dir),
+        true,
         user,
         Some("123456789"),
         req,
@@ -778,6 +779,7 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
         &db,
         Some(&r2),
         None,
+        true,
         user,
         Some("123456789"),
         serde_json::from_value(json!({
@@ -807,6 +809,7 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
         &db,
         Some(&r2),
         Some(&work_dir),
+        true,
         user,
         Some("123456789"),
         serde_json::from_value(json!({
@@ -1189,6 +1192,374 @@ async fn packOneClearsMicrosecondCompactionDueAndMarkPackRetryAdvances() -> anyh
             .fetch_one(&db)
             .await?;
     assert!(after_prints_due.is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn careerRacesIngestPackMoveAndDirtyRewrite() -> anyhow::Result<()> {
+    use crate::ingest::career_races::{
+        decodeMultiFrameJsonlLines, packCareerRacesRound, rewriteDirtyCareerRaceFiles,
+    };
+    use crate::r2::zstdBytes;
+    use crate::types::career_races::CareerRacePackThresholds;
+    use crate::types::workdir::WORK_DIR_SENTINEL;
+    use crate::workdir::WorkDir;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let db = openDb().await?;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE career_races_waiting (
+             replay_id uuid PRIMARY KEY,
+             account_id varchar NOT NULL,
+             run_id uuid,
+             region varchar NOT NULL,
+             turn smallint,
+             race_id integer,
+             recorded_at timestamptz NOT NULL,
+             signed boolean NOT NULL,
+             sim_status varchar NOT NULL DEFAULT 'pending',
+             sim_engine_build varchar,
+             sim_validation jsonb,
+             check_due timestamptz NOT NULL DEFAULT NOW(),
+             recording_key text,
+             setup bytea
+         );
+         CREATE TEMP TABLE career_race_files (
+             file_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+             file_key text NOT NULL UNIQUE,
+             file_bytes bigint NOT NULL,
+             race_count integer NOT NULL,
+             dirty_since timestamptz,
+             created_at timestamptz NOT NULL DEFAULT NOW()
+         );
+         CREATE TEMP TABLE career_race_sets (
+             set_id uuid PRIMARY KEY,
+             account_id varchar NOT NULL,
+             is_career_known boolean NOT NULL,
+             region varchar NOT NULL,
+             recorded_at timestamptz NOT NULL,
+             signed boolean NOT NULL,
+             replay_ids uuid[] NOT NULL,
+             turns smallint[] NOT NULL,
+             race_ids integer[] NOT NULL,
+             ranks smallint[] NOT NULL,
+             file_id integer NOT NULL REFERENCES career_race_files (file_id),
+             block_offset bigint NOT NULL,
+             block_bytes integer NOT NULL,
+             visibility varchar NOT NULL DEFAULT 'private',
+             redact_trainer boolean NOT NULL DEFAULT FALSE,
+             deleted_at timestamptz
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    let store: Store = Arc::new(Mutex::new(HashMap::new()));
+    let store_clone = Arc::clone(&store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let app = axum::Router::new()
+        .fallback(
+            move |State(store): State<Store>,
+                  method: Method,
+                  uri: Uri,
+                  headers: HeaderMap,
+                  body: Bytes| async move {
+                let path = uri.path().trim_start_matches('/').to_string();
+                match method {
+                    Method::PUT => {
+                        store.lock().unwrap().insert(path, body.to_vec());
+                        (StatusCode::OK, Vec::new())
+                    }
+                    Method::GET => {
+                        let guard = store.lock().unwrap();
+                        let Some(bytes) = guard.get(&path) else {
+                            return (StatusCode::NOT_FOUND, Vec::new());
+                        };
+                        if let Some(range) = headers
+                            .get(axum::http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            if let Some(spec) = range.strip_prefix("bytes=") {
+                                if let Some((s, e)) = spec.split_once('-') {
+                                    let start: usize = s.parse().unwrap_or(0);
+                                    let end: usize = e.parse().unwrap_or(bytes.len());
+                                    let slice = bytes
+                                        .get(start..=end.min(bytes.len().saturating_sub(1)))
+                                        .unwrap_or(&[]);
+                                    return (StatusCode::PARTIAL_CONTENT, slice.to_vec());
+                                }
+                            }
+                        }
+                        (StatusCode::OK, bytes.clone())
+                    }
+                    Method::DELETE => {
+                        store.lock().unwrap().remove(&path);
+                        (StatusCode::OK, Vec::new())
+                    }
+                    _ => (StatusCode::METHOD_NOT_ALLOWED, Vec::new()),
+                }
+            },
+        )
+        .with_state(store_clone);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let r2 = R2Client::forTests(R2Config {
+        endpoint: format!("http://{host}"),
+        host,
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        runs_bucket: "runs".into(),
+        replays_bucket: "replays".into(),
+        shares_bucket: "shares".into(),
+        crashes_bucket: "crashes".into(),
+    });
+
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('123456789', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let root = std::env::temp_dir().join(format!("umamoe-career-races-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    std::fs::File::create(root.join(WORK_DIR_SENTINEL))?;
+    let work_dir = WorkDir::new(
+        Some(root.clone()),
+        Duration::from_secs(2),
+        Duration::from_secs(30),
+    );
+
+    let run_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO training_runs (run_id, account_id, scenario_id, run_mode, status) \
+         VALUES ($1, '123456789', 5, 'manual', 'completed')",
+    )
+    .bind(run_id)
+    .execute(&db)
+    .await?;
+
+    let replay_1 = Uuid::new_v4();
+    let req1: crate::types::companion::RaceReplayIngestRequest = serde_json::from_value(json!({
+        "replay_id": replay_1,
+        "race_kind": "career",
+        "race_id": 910024,
+        "run_id": run_id,
+        "region": "global",
+        "turn": 12,
+        "replay_payload": {
+            "race_type": 6,
+            "own_gates": [3],
+            "race_horse_data_array": [{ "frame_order": 3, "finish_order": 1 }],
+            "race_scenario": "fake_scenario"
+        }
+    }))?;
+    let res1 = ingestRaceReplay(
+        &db,
+        Some(&r2),
+        Some(&work_dir),
+        true,
+        user,
+        Some("123456789"),
+        req1,
+    )
+    .await?;
+    assert_eq!(res1.inserted, 1);
+    assert!(res1.r2_key.as_deref().unwrap().contains("/career/"));
+
+    let normal_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM race_replays")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(normal_count, 0);
+
+    let setup_bytes = zstdBytes(
+        &serde_json::to_vec(&json!({
+            "race_type": 6,
+            "own_gates": [3],
+            "race_horse_data_array": [{ "frame_order": 3, "finish_order": 1 }]
+        }))?,
+        3,
+    )?;
+    sqlx::query(
+        "UPDATE career_races_waiting SET sim_status = 'verified', recording_key = NULL, setup = $2 \
+         WHERE replay_id = $1",
+    )
+    .bind(replay_1)
+    .bind(&setup_bytes)
+    .execute(&db)
+    .await?;
+
+    let thresholds = CareerRacePackThresholds {
+        ready_batch_count: 1,
+        ready_max_wait_hours: 0,
+        idle_days: 7,
+        frame_target_races: 400,
+    };
+    assert_eq!(packCareerRacesRound(&db, &r2, thresholds).await?, 1);
+
+    let (old_file_id, old_file_key): (i32, String) =
+        sqlx::query_as("SELECT file_id, file_key FROM career_race_files")
+            .fetch_one(&db)
+            .await?;
+
+    let replay_2 = Uuid::new_v4();
+    let req2: crate::types::companion::RaceReplayIngestRequest = serde_json::from_value(json!({
+        "replay_id": replay_2,
+        "race_kind": "career",
+        "race_id": 910030,
+        "run_id": run_id,
+        "region": "global",
+        "turn": 24,
+        "replay_payload": {
+            "race_type": 6,
+            "own_gates": [3],
+            "race_horse_data_array": [{ "frame_order": 3, "finish_order": 2 }],
+            "race_scenario": "fake_scenario_2"
+        }
+    }))?;
+    ingestRaceReplay(
+        &db,
+        Some(&r2),
+        Some(&work_dir),
+        true,
+        user,
+        Some("123456789"),
+        req2,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE career_races_waiting SET sim_status = 'verified', recording_key = NULL, setup = $2 \
+         WHERE replay_id = $1",
+    )
+    .bind(replay_2)
+    .bind(&setup_bytes)
+    .execute(&db)
+    .await?;
+
+    assert_eq!(packCareerRacesRound(&db, &r2, thresholds).await?, 1);
+    let old_dirty: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT dirty_since FROM career_race_files WHERE file_id = $1")
+            .bind(old_file_id)
+            .fetch_one(&db)
+            .await?;
+    assert!(old_dirty.is_some());
+
+    assert_eq!(rewriteDirtyCareerRaceFiles(&db, &r2, thresholds).await?, 1);
+    assert!(!store
+        .lock()
+        .unwrap()
+        .contains_key(&format!("replays/{old_file_key}")));
+
+    let new_file_key: String = sqlx::query_scalar(
+        "SELECT f.file_key FROM career_race_sets s JOIN career_race_files f ON f.file_id = s.file_id WHERE s.set_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&db)
+    .await?;
+    let new_bytes = store
+        .lock()
+        .unwrap()
+        .get(&format!("replays/{new_file_key}"))
+        .unwrap()
+        .clone();
+    assert_eq!(decodeMultiFrameJsonlLines(&new_bytes)?.len(), 2);
+
+    let preserved_waiting = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO career_races_waiting (
+             replay_id, account_id, run_id, region, turn, race_id, recorded_at, signed,
+             sim_status, recording_key, setup
+         ) VALUES ($1, '123456789', $2, 'global', 1, 910001, NOW(), TRUE, 'unverifiable', 'u/123456789/career/2026-12/kept.json.zst', $3)",
+    )
+    .bind(preserved_waiting)
+    .bind(run_id)
+    .bind(&setup_bytes)
+    .execute(&db)
+    .await?;
+
+    sqlx::query(
+        "UPDATE career_race_sets \
+         SET deleted_at = NOW(), replay_ids = replay_ids || ARRAY[$2]::uuid[] \
+         WHERE set_id = $1",
+    )
+    .bind(run_id)
+    .bind(preserved_waiting)
+    .execute(&db)
+    .await?;
+    assert_eq!(packCareerRacesRound(&db, &r2, thresholds).await?, 0);
+
+    let replay_3 = Uuid::new_v4();
+    let req3: crate::types::companion::RaceReplayIngestRequest = serde_json::from_value(json!({
+        "replay_id": replay_3,
+        "race_kind": "career",
+        "race_id": 910040,
+        "run_id": run_id,
+        "region": "global",
+        "turn": 30,
+        "replay_payload": {
+            "race_type": 6,
+            "own_gates": [2],
+            "ranks": [4, 1, 3],
+            "race_horse_data_array": [{ "frame_order": 2 }],
+            "race_scenario": "fake_scenario_3"
+        }
+    }))?;
+    ingestRaceReplay(
+        &db,
+        Some(&r2),
+        Some(&work_dir),
+        true,
+        user,
+        Some("123456789"),
+        req3,
+    )
+    .await?;
+    let extracted_setup_bytes = zstdBytes(
+        &serde_json::to_vec(&json!({
+            "race_type": 6,
+            "own_gates": [2],
+            "ranks": [4, 1, 3],
+            "race_horse_data_array": [{ "frame_order": 2 }]
+        }))?,
+        3,
+    )?;
+    sqlx::query(
+        "UPDATE career_races_waiting SET sim_status = 'verified', recording_key = NULL, setup = $2 \
+         WHERE replay_id = $1",
+    )
+    .bind(replay_3)
+    .bind(&extracted_setup_bytes)
+    .execute(&db)
+    .await?;
+
+    assert_eq!(packCareerRacesRound(&db, &r2, thresholds).await?, 1);
+
+    type ResurrectedSetRow = (Option<chrono::DateTime<chrono::Utc>>, Vec<Uuid>, Vec<i16>);
+    let (resurrected_deleted, resurrected_replays, resurrected_ranks): ResurrectedSetRow =
+        sqlx::query_as(
+            "SELECT deleted_at, replay_ids, ranks FROM career_race_sets WHERE set_id = $1",
+        )
+        .bind(run_id)
+        .fetch_one(&db)
+        .await?;
+    assert!(resurrected_deleted.is_none());
+    assert_eq!(resurrected_replays, vec![replay_3]);
+    assert_eq!(resurrected_ranks, vec![1]);
+
+    let replay_3_waiting: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM career_races_waiting WHERE replay_id = $1")
+            .bind(replay_3)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(replay_3_waiting, 0);
 
     let _ = std::fs::remove_dir_all(&root);
     Ok(())

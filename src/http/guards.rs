@@ -13,7 +13,7 @@ use crate::ingest::{AppError, Result};
 pub use crate::types::companion::SigningConfig;
 use crate::types::companion::{DEFAULT_SIGNING_MAX_SKEW_SECS, FORBIDDEN_AUTH_KEYS};
 
-pub const MAX_DECOMPRESSED_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -481,12 +481,35 @@ mod tests {
         let unsupported = decodeRequestBody(&br_headers, plain).unwrap_err();
         assert!(matches!(unsupported, AppError::UnsupportedMediaType(_)));
 
-        // Zip bomb test: > 32 MiB of zeros compresses into ~33 KiB
+        // Zip bomb test: > 128 MiB of zeros compresses into ~130 KiB
         let bomb_raw = vec![0u8; MAX_DECOMPRESSED_BODY_BYTES + 1024];
         let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::fast());
         bomb_enc.write_all(&bomb_raw).unwrap();
         let bomb_gz = bomb_enc.finish().unwrap();
         let bomb_err = decodeRequestBody(&gz_headers, &bomb_gz).unwrap_err();
         assert!(matches!(bomb_err, AppError::PayloadTooLarge(_)));
+
+        // Outage recovery batch: 40 gzipped career races (~40 MiB uncompressed) fits within limit
+        let race_blob = "x".repeat(1_000_000);
+        let items: Vec<serde_json::Value> = (0..40)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("career-race-{i}"),
+                    "type": "race_replay",
+                    "payload": {
+                        "race_kind": "career",
+                        "replay_payload": { "race_scenario": race_blob }
+                    }
+                })
+            })
+            .collect();
+        let batch_raw = serde_json::to_vec(&serde_json::json!({ "items": items })).unwrap();
+        assert!(batch_raw.len() > 32 * 1024 * 1024);
+        assert!(batch_raw.len() < MAX_DECOMPRESSED_BODY_BYTES);
+        let mut batch_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        batch_enc.write_all(&batch_raw).unwrap();
+        let batch_gz = batch_enc.finish().unwrap();
+        let decoded_batch = decodeRequestBody(&gz_headers, &batch_gz).unwrap();
+        assert_eq!(decoded_batch.len(), batch_raw.len());
     }
 }

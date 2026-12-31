@@ -16,6 +16,7 @@ pub struct AppState {
     pub auth_backend: AuthBackend,
     pub r2: Option<Arc<R2Client>>,
     pub work_dir: WorkDir,
+    pub career_races_enabled: bool,
     pub signing: SigningConfig,
     pub crash_webhook_url: Option<String>,
     /// From this time on, only uploads signed by Umapyon are taken.

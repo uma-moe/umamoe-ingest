@@ -5,12 +5,12 @@ use chrono::{DateTime, Utc};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use hmac::{Hmac, Mac};
 use reqwest::{
-    header::{HeaderMap, HeaderValue, CONTENT_ENCODING, CONTENT_TYPE, HOST},
+    header::{HeaderMap, HeaderValue, CONTENT_ENCODING, CONTENT_TYPE, HOST, RANGE},
     Method, Url,
 };
 use sha2::{Digest, Sha256};
 
-pub use crate::types::r2::{R2Config, R2Error};
+pub use crate::types::r2::{ListedR2Object, R2Config, R2Error};
 use crate::types::r2::{
     DEFAULT_REPLAYS_BUCKET, DEFAULT_RUNS_BUCKET, DEFAULT_SHARES_BUCKET, MAX_R2_UNPACKED_BYTES,
 };
@@ -152,6 +152,96 @@ impl R2Client {
         Ok(Some(resp.bytes().await?.to_vec()))
     }
 
+    pub async fn getObjectRange(
+        &self,
+        bucket: &str,
+        key: &str,
+        offset: i64,
+        len: i32,
+    ) -> Result<Option<Vec<u8>>, R2Error> {
+        if offset < 0 || len <= 0 {
+            return Ok(None);
+        }
+        let end = offset + i64::from(len) - 1;
+        let canonical_uri = buildCanonicalUri(bucket, key);
+        let url = format!("{}{}", self.config.endpoint, canonical_uri);
+        let mut headers =
+            self.signedHeaders(Method::GET.as_str(), &canonical_uri, &[], Utc::now())?;
+        headers.insert(
+            RANGE,
+            HeaderValue::from_str(&format!("bytes={offset}-{end}"))
+                .map_err(|e| R2Error::InvalidHeader(e.to_string()))?,
+        );
+
+        let resp = self.http.get(&url).headers(headers).send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(R2Error::Upstream {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(Some(resp.bytes().await?.to_vec()))
+    }
+
+    pub async fn listObjects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<Vec<ListedR2Object>, R2Error> {
+        let mut items = Vec::new();
+        let mut continuation_token: Option<String> = None;
+
+        loop {
+            let mut query_params = vec![
+                ("list-type", "2".to_string()),
+                ("prefix", prefix.to_string()),
+            ];
+            if let Some(token) = &continuation_token {
+                query_params.push(("continuation-token", token.clone()));
+            }
+
+            let canonical_uri = format!("/{}", encodeSegment(bucket));
+            let query_refs: Vec<(&str, &str)> =
+                query_params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let canonical_query = buildCanonicalQuery(&query_refs);
+            let url = format!(
+                "{}{}?{}",
+                self.config.endpoint, canonical_uri, canonical_query
+            );
+            let headers = self.signedHeadersWithQuery(
+                Method::GET.as_str(),
+                &canonical_uri,
+                &query_refs,
+                &[],
+                Utc::now(),
+            )?;
+
+            let resp = self.http.get(&url).headers(headers).send().await?;
+            let status = resp.status();
+            let xml = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(R2Error::Upstream {
+                    status: status.as_u16(),
+                    body: xml,
+                });
+            }
+
+            let (page_items, next_token) = parseListObjectsV2Xml(&xml);
+            items.extend(page_items);
+
+            match next_token {
+                Some(token) if !token.is_empty() => continuation_token = Some(token),
+                _ => break,
+            }
+        }
+
+        Ok(items)
+    }
+
     pub async fn deleteObject(&self, bucket: &str, key: &str) -> Result<(), R2Error> {
         let canonical_uri = buildCanonicalUri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
@@ -178,9 +268,21 @@ impl R2Client {
         payload: &[u8],
         now: DateTime<Utc>,
     ) -> Result<HeaderMap, R2Error> {
+        self.signedHeadersWithQuery(method, canonical_uri, &[], payload, now)
+    }
+
+    fn signedHeadersWithQuery(
+        &self,
+        method: &str,
+        canonical_uri: &str,
+        query: &[(&str, &str)],
+        payload: &[u8],
+        now: DateTime<Utc>,
+    ) -> Result<HeaderMap, R2Error> {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
         let payload_hash = sha256Hex(payload);
+        let canonical_query = buildCanonicalQuery(query);
 
         let canonical_headers = format!(
             "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
@@ -189,7 +291,7 @@ impl R2Client {
         let signed_headers = "host;x-amz-content-sha256;x-amz-date";
 
         let canonical_request = format!(
-            "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
         );
 
         let credential_scope = format!("{date_stamp}/auto/s3/aws4_request");
@@ -270,6 +372,76 @@ pub fn decompressBytes(input: &[u8]) -> Result<Vec<u8>, R2Error> {
         )));
     }
     Ok(out)
+}
+
+fn buildCanonicalQuery(params: &[(&str, &str)]) -> String {
+    let mut encoded: Vec<(String, String)> = params
+        .iter()
+        .map(|(k, v)| (encodeSegment(k), encodeSegment(v)))
+        .collect();
+    encoded.sort();
+    encoded
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn parseListObjectsV2Xml(xml: &str) -> (Vec<ListedR2Object>, Option<String>) {
+    let mut items = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Contents>") {
+        let after = &rest[start + "<Contents>".len()..];
+        let Some(end) = after.find("</Contents>") else {
+            break;
+        };
+        let block = &after[..end];
+        if let Some(key) = extractXmlTags(block, "Key").into_iter().next() {
+            let modified = extractXmlTags(block, "LastModified")
+                .into_iter()
+                .next()
+                .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            items.push((key, modified));
+        }
+        rest = &after[end + "</Contents>".len()..];
+    }
+    let is_truncated = extractXmlTags(xml, "IsTruncated")
+        .into_iter()
+        .next()
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let next_token = if is_truncated {
+        extractXmlTags(xml, "NextContinuationToken")
+            .into_iter()
+            .next()
+    } else {
+        None
+    };
+    (items, next_token)
+}
+
+fn extractXmlTags(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut results = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        results.push(unescapeXml(&after_open[..end]));
+        rest = &after_open[end + close.len()..];
+    }
+    results
+}
+
+fn unescapeXml(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
 }
 
 fn nonEmptyEnv(name: &str) -> Option<String> {

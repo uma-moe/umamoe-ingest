@@ -381,6 +381,10 @@ pub struct RaceReplayIngestRequest {
     #[serde(default = "defaultRaceKind")]
     pub race_kind: String,
     pub race_id: Option<i64>,
+    pub run_id: Option<Uuid>,
+    #[serde(default = "defaultRegion")]
+    pub region: String,
+    pub turn: Option<i16>,
     pub cm_id: Option<i32>,
     #[serde(default)]
     pub round_no: Option<i16>,
