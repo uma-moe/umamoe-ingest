@@ -2199,6 +2199,11 @@ pub async fn ingestTrainingRunTurns(
                 END,
                 -- One unsigned upload is enough to lose the mark, and nothing brings it back.
                 signed = training_runs.signed AND EXCLUDED.signed,
+                -- A turn that arrives after the end goes into the merged log as well.
+                compaction_due = CASE
+                    WHEN training_runs.status = 'completed' THEN NOW()
+                    ELSE training_runs.compaction_due
+                END,
                 updated_at = NOW()
             WHERE training_runs.account_id = EXCLUDED.account_id
             "#,

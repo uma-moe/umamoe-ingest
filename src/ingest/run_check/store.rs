@@ -105,14 +105,20 @@ async fn storeVerdict(
 }
 
 /// The first run with these trainings is the original, so it stays one when it is uploaded again.
+///
+/// `OFFSET 0` looks each print up by itself. Without it PostgreSQL reads every run there is.
+/// The operator is written out, because the one of `intarray` cannot use the index.
 async fn isCopy(db: &PgPool, run_id: Uuid, prints: &[i32]) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS ( \
-             SELECT 1 FROM training_runs earlier \
-             WHERE earlier.log_prints && $1 \
-               AND earlier.created_at < (SELECT created_at FROM training_runs WHERE run_id = $2) \
-               AND (SELECT count(*) FROM unnest(earlier.log_prints) print \
-                    WHERE print = ANY ($1)) >= $3 \
+             SELECT 1 FROM unnest($1) print \
+             CROSS JOIN LATERAL ( \
+                 SELECT run_id, created_at FROM training_runs \
+                 WHERE log_prints OPERATOR(pg_catalog.@>) ARRAY[print] OFFSET 0 \
+             ) earlier \
+             WHERE earlier.created_at < (SELECT created_at FROM training_runs WHERE run_id = $2) \
+             GROUP BY earlier.run_id \
+             HAVING count(DISTINCT print) >= $3 \
          )",
     )
     .bind(prints)

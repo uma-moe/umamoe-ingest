@@ -40,6 +40,7 @@ async fn openDb() -> anyhow::Result<PgPool> {
              speed int, stamina int, power int, guts int, wit int, total_stats int,
              blue_stars smallint, pink_stars smallint, talent_level smallint, final_skill_ids int[],
              parents jsonb, sparks jsonb, summary_metrics jsonb, compaction_due timestamptz,
+             r2_log_key text,
              visibility varchar, share_scope varchar, redact_trainer boolean,
              rollup_counted boolean, started_at timestamptz, completed_at timestamptz,
              updated_at timestamptz, signed boolean NOT NULL DEFAULT FALSE
@@ -264,4 +265,132 @@ fn nobodyCanClaimASignature() {
     }))
     .unwrap();
     assert!(!run.is_signed);
+}
+
+/// Storage that keeps what it is given.
+async fn openRealStorage() -> anyhow::Result<(std::sync::Arc<R2Client>, std::sync::Arc<Files>)> {
+    use axum::{body::Bytes, extract::State, http::StatusCode, response::IntoResponse};
+
+    let files = std::sync::Arc::new(Files::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let app = axum::Router::new()
+        .fallback(
+            |State(files): State<std::sync::Arc<Files>>,
+             method: axum::http::Method,
+             uri: axum::http::Uri,
+             body: Bytes| async move {
+                let (mut files, key) = (files.lock().unwrap(), uri.path().to_string());
+                match method.as_str() {
+                    "PUT" => files
+                        .insert(key, body.to_vec())
+                        .map_or(StatusCode::OK, |_| StatusCode::OK)
+                        .into_response(),
+                    "DELETE" => files
+                        .remove(&key)
+                        .map_or(StatusCode::NO_CONTENT, |_| StatusCode::NO_CONTENT)
+                        .into_response(),
+                    _ => files.get(&key).cloned().map_or(
+                        StatusCode::NOT_FOUND.into_response(),
+                        IntoResponse::into_response,
+                    ),
+                }
+            },
+        )
+        .with_state(files.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = R2Client::forTests(R2Config {
+        endpoint: format!("http://{host}"),
+        host,
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        runs_bucket: "runs".into(),
+        replays_bucket: "replays".into(),
+        crashes_bucket: "crashes".into(),
+    });
+    Ok((std::sync::Arc::new(client), files))
+}
+
+type Files = std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>;
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
+    use crate::ingest::run_log::mergeRound;
+    use std::io::Read;
+
+    let (db, (storage, files)) = (openDb().await?, openRealStorage().await?);
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('owner', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let run_id = Uuid::new_v4();
+    let upload = |turn: i32| {
+        let (db, storage) = (db.clone(), storage.clone());
+        async move {
+            let turns = serde_json::from_value(json!({
+                "run_id": run_id, "scenario_id": 5, "turn": turn, "payload": {"events": [turn]}
+            }))?;
+            ingestTrainingRunTurns(&db, Some(&storage), user, None, turns).await?;
+            anyhow::Ok(())
+        }
+    };
+    let merged = || {
+        let files = files.lock().unwrap();
+        let (_, packed) = files
+            .iter()
+            .find(|(key, _)| key.ends_with("/log.json.gz"))?;
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(packed.as_slice())
+            .read_to_string(&mut text)
+            .ok()?;
+        let log: Value = serde_json::from_str(&text).ok()?;
+        let turns = log["turns"].as_array()?;
+        let turns: Vec<i64> = turns
+            .iter()
+            .filter_map(|turn| turn["turn"].as_i64())
+            .collect();
+        assert_eq!(log["turn_count"], turns.len());
+        Some(turns)
+    };
+    let due = || {
+        sqlx::query_as::<_, (bool, bool)>(
+            "SELECT compaction_due IS NOT NULL, r2_log_key IS NOT NULL FROM training_runs",
+        )
+        .fetch_one(&db)
+    };
+
+    for turn in [2, 1, 10] {
+        upload(turn).await?;
+    }
+    assert_eq!(
+        mergeRound(&db, &storage).await?,
+        0,
+        "it is still being played"
+    );
+
+    sqlx::query("UPDATE training_runs SET rollup_counted = TRUE")
+        .execute(&db)
+        .await?;
+    let mut run = request(run_id, "completed", 1000);
+    run.run_mode = serde_json::from_value(json!("manual"))?;
+    ingestTrainingRun(&db, Some(&storage), user, None, run).await?;
+    assert_eq!(due().await?, (true, false));
+    assert_eq!(mergeRound(&db, &storage).await?, 1);
+    assert_eq!(merged(), Some(vec![1, 2, 10]));
+    assert_eq!(due().await?, (false, true));
+    assert_eq!(mergeRound(&db, &storage).await?, 0);
+
+    upload(5).await?;
+    assert_eq!(
+        due().await?,
+        (true, true),
+        "the old file serves until the new one is there"
+    );
+    mergeRound(&db, &storage).await?;
+    assert_eq!(merged(), Some(vec![1, 2, 5, 10]));
+    assert_eq!(due().await?, (false, true));
+    Ok(())
 }
