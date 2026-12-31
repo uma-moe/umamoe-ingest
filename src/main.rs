@@ -7,6 +7,7 @@ use umamoe_ingest::{
     http::{self, auth::AuthBackend, guards::SigningConfig, AppState},
     ingest::run_log,
     r2::R2Client,
+    workdir::{self, WorkDir},
 };
 
 #[tokio::main]
@@ -88,10 +89,19 @@ async fn main() {
         tokio::spawn(run_log::mergeLogs(db.clone(), r2.clone()));
     }
 
+    let work_dir = WorkDir::fromEnv();
+    if let Some(root) = work_dir.root() {
+        info!(path = %root.display(), "Companion working folder configured");
+        workdir::spawnTmpSweepLoop(work_dir.clone());
+    } else {
+        info!("COMPANION_WORK_DIR is not set; using R2-only companion storage");
+    }
+
     let state = AppState {
         db,
         auth_backend,
         r2,
+        work_dir,
         signing,
         crash_webhook_url,
         signed_from,

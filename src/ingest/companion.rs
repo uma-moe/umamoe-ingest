@@ -5,11 +5,13 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::ingest::{
-    isSyncEnabled, lockAccountIngest, race_check, resolveAccountId,
+    isSyncEnabled, lockAccountIngest, race_check, replay_setup, resolveAccountId,
     run_check::{self, RunResult},
     AppError, Result,
 };
 use crate::r2::{gzipBytes, R2Client};
+use crate::types::workdir::{REPLAY_ZSTD_CONTENT_TYPE, SETUP_FORMAT_ZSTD, WORK_DIR_ZSTD_LEVEL};
+use crate::workdir::{zstdBytes, WorkDir};
 use crate::types::companion::{
     AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
     CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest, GachaPullsIngestRequest,
@@ -3044,9 +3046,99 @@ fn extractReplayMeta(req: &RaceReplayIngestRequest) -> (Option<i16>, Option<i16>
     (round_no, race_num, room_id, course_id, random_seed)
 }
 
+enum ReplayRecordingTarget {
+    None,
+    WorkDir,
+    R2,
+}
+
+async fn deleteUploadedReplayRecording(
+    target: ReplayRecordingTarget,
+    r2: Option<&R2Client>,
+    work_dir: Option<&WorkDir>,
+    key: Option<&str>,
+) {
+    let Some(key) = key else {
+        return;
+    };
+    match target {
+        ReplayRecordingTarget::None => {}
+        ReplayRecordingTarget::WorkDir => {
+            if let Some(wd) = work_dir {
+                let _ = wd.deleteFile("replays", key).await;
+            }
+        }
+        ReplayRecordingTarget::R2 => {
+            if let Some(client) = r2 {
+                let _ = client.deleteObject(client.replaysBucket(), key).await;
+            }
+        }
+    }
+}
+
+async fn storeRaceSetup(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    replay_id: Uuid,
+    setup_json: &serde_json::Value,
+) -> Result<()> {
+    let has_race_setups: bool = sqlx::query_scalar("SELECT to_regclass('race_setups') IS NOT NULL")
+        .fetch_one(&mut **tx)
+        .await?;
+    if !has_race_setups {
+        return Ok(());
+    }
+
+    let has_dicts: bool =
+        sqlx::query_scalar("SELECT to_regclass('race_dictionaries') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    let newest_dict: Option<(i16, Vec<u8>)> = if has_dicts {
+        sqlx::query_as(
+            "SELECT dictionary_id, data FROM race_dictionaries ORDER BY dictionary_id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+    } else {
+        None
+    };
+    let (dict_id, dict_bytes) = match newest_dict {
+        Some((id, bytes)) => (Some(id), Some(bytes)),
+        None => (None, None),
+    };
+
+    let packed = match replay_setup::packAndVerifySetup(setup_json, dict_bytes.as_deref()) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::error!(
+                %replay_id,
+                error = %err,
+                "Compressed setup verification failed; skipping race_setups insert"
+            );
+            return Ok(());
+        }
+    };
+
+    sqlx::query(
+        r#"
+        INSERT INTO race_setups (replay_id, format, dictionary_id, setup)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (replay_id) DO NOTHING
+        "#,
+    )
+    .bind(replay_id)
+    .bind(SETUP_FORMAT_ZSTD)
+    .bind(dict_id)
+    .bind(packed)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}
+
 pub async fn ingestRaceReplay(
     db: &PgPool,
     r2: Option<&R2Client>,
+    work_dir: Option<&WorkDir>,
     user_id: Uuid,
     requested_account: Option<&str>,
     req: RaceReplayIngestRequest,
@@ -3098,35 +3190,81 @@ pub async fn ingestRaceReplay(
     let mut setup_json = req.replay_payload.clone();
     stripRaceScenarios(&mut setup_json);
 
-    let (r2_key, size, sim_status) = if has_scenario {
-        let client = r2.ok_or_else(|| {
-            AppError::ServiceUnavailable("R2 storage is not configured for race replays".into())
-        })?;
+    let (r2_key, size, sim_status, recording_target) = if has_scenario {
         let month_bucket = recorded_at.format("%Y-%m");
-        let key = format!("u/{account_id}/{month_bucket}/{replay_id}.json.gz");
-
         let json_bytes = serde_json::to_vec(&req.replay_payload)
             .map_err(|e| AppError::Internal(format!("Failed to serialize replay: {e}")))?;
-        let gz_bytes = gzipBytes(&json_bytes)
-            .map_err(|e| AppError::Internal(format!("Failed to gzip replay: {e}")))?;
-        let gz_size = gz_bytes.len() as i64;
 
-        client
-            .putObject(
-                client.replaysBucket(),
-                &key,
-                gz_bytes,
-                "application/json",
-                Some("gzip"),
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("R2 putObject failed for {key}: {e:?}");
-                AppError::ServiceUnavailable(format!("R2 upload failed: {e}"))
+        if let Some(wd) = work_dir.filter(|w| w.isConfigured()) {
+            let key = format!("u/{account_id}/{month_bucket}/{replay_id}.json.zst");
+            let zstd_bytes = zstdBytes(&json_bytes, WORK_DIR_ZSTD_LEVEL)
+                .map_err(|e| AppError::Internal(format!("Failed to zstd-compress replay: {e}")))?;
+            let zstd_size = zstd_bytes.len() as i64;
+
+            if wd.writeReplay(&account_id, &key, &zstd_bytes).await {
+                (
+                    Some(key),
+                    Some(zstd_size),
+                    "pending",
+                    ReplayRecordingTarget::WorkDir,
+                )
+            } else {
+                let client = r2.ok_or_else(|| {
+                    AppError::ServiceUnavailable(
+                        "R2 storage is not configured for race replays".into(),
+                    )
+                })?;
+                client
+                    .putObject(
+                        client.replaysBucket(),
+                        &key,
+                        zstd_bytes,
+                        REPLAY_ZSTD_CONTENT_TYPE,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| {
+                        tracing::error!("R2 putObject failed for {key}: {e:?}");
+                        AppError::ServiceUnavailable(format!("R2 upload failed: {e}"))
+                    })?;
+                (
+                    Some(key),
+                    Some(zstd_size),
+                    "pending",
+                    ReplayRecordingTarget::R2,
+                )
+            }
+        } else {
+            let client = r2.ok_or_else(|| {
+                AppError::ServiceUnavailable("R2 storage is not configured for race replays".into())
             })?;
-        (Some(key), Some(gz_size), "pending")
+            let key = format!("u/{account_id}/{month_bucket}/{replay_id}.json.gz");
+            let gz_bytes = gzipBytes(&json_bytes)
+                .map_err(|e| AppError::Internal(format!("Failed to gzip replay: {e}")))?;
+            let gz_size = gz_bytes.len() as i64;
+
+            client
+                .putObject(
+                    client.replaysBucket(),
+                    &key,
+                    gz_bytes,
+                    "application/json",
+                    Some("gzip"),
+                )
+                .await
+                .map_err(|e| {
+                    tracing::error!("R2 putObject failed for {key}: {e:?}");
+                    AppError::ServiceUnavailable(format!("R2 upload failed: {e}"))
+                })?;
+            (
+                Some(key),
+                Some(gz_size),
+                "pending",
+                ReplayRecordingTarget::R2,
+            )
+        }
     } else {
-        (None, None, "setup_only")
+        (None, None, "setup_only", ReplayRecordingTarget::None)
     };
 
     let db_result: Result<u64> = async {
@@ -3199,6 +3337,10 @@ pub async fn ingestRaceReplay(
             Err(err) => return Err(err.into()),
         };
 
+        if inserted > 0 {
+            storeRaceSetup(&mut tx, replay_id, &setup_json).await?;
+        }
+
         tx.commit().await?;
         Ok(inserted)
     }
@@ -3207,9 +3349,7 @@ pub async fn ingestRaceReplay(
     let inserted = match db_result {
         Ok(rows) => rows,
         Err(err) => {
-            if let (Some(client), Some(key)) = (r2, r2_key.as_deref()) {
-                let _ = client.deleteObject(client.replaysBucket(), key).await;
-            }
+            deleteUploadedReplayRecording(recording_target, r2, work_dir, r2_key.as_deref()).await;
             return Err(err);
         }
     };
@@ -3220,10 +3360,7 @@ pub async fn ingestRaceReplay(
                 .fetch_optional(db)
                 .await?;
         if owner.is_some_and(|owner| owner != account_id) {
-            // Someone else in the room was faster by a moment. The next try finds their row.
-            if let (Some(client), Some(key)) = (r2, r2_key.as_deref()) {
-                let _ = client.deleteObject(client.replaysBucket(), key).await;
-            }
+            deleteUploadedReplayRecording(recording_target, r2, work_dir, r2_key.as_deref()).await;
             return Err(AppError::ServiceUnavailable(
                 "This race is being stored right now".into(),
             ));

@@ -3,7 +3,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::{http::auth::AuthBackend, r2::R2Client, types::companion::SigningConfig};
+use crate::{
+    http::auth::AuthBackend, r2::R2Client, types::companion::SigningConfig, workdir::WorkDir,
+};
 
 // 128 MB cap leaves headroom for large veteran lists.
 pub(crate) const BODY_LIMIT: usize = 128 * 1024 * 1024;
@@ -13,6 +15,7 @@ pub struct AppState {
     pub db: sqlx::PgPool,
     pub auth_backend: AuthBackend,
     pub r2: Option<Arc<R2Client>>,
+    pub work_dir: WorkDir,
     pub signing: SigningConfig,
     pub crash_webhook_url: Option<String>,
     /// From this time on, only uploads signed by Umapyon are taken.

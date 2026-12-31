@@ -32,6 +32,7 @@ sha2 = "0.10"
 ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
 hex = "0.4"
 flate2 = "1"
+zstd = "0.13"
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }

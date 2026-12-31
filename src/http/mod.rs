@@ -80,6 +80,7 @@ mod tests {
             db: sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             auth_backend: auth::AuthBackend::fromEnv(),
             r2: None,
+            work_dir: crate::workdir::WorkDir::disabled(),
             signing: SigningConfig::default(),
             crash_webhook_url: None,
             signed_from: None,
