@@ -267,6 +267,48 @@ fn nobodyCanClaimASignature() {
     assert!(!run.is_signed);
 }
 
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn completedRunWritesOnlyRegionRollup() -> anyhow::Result<()> {
+    let db = openDb().await?;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE trainer_run_region_rollup (
+             account_id varchar, region varchar, scenario_id int, run_mode varchar,
+             run_count bigint, best_rank_score bigint, rank_score_sum bigint,
+             total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
+             blue_3star_count bigint, blue_recorded_count bigint,
+             pink_3star_count bigint, pink_recorded_count bigint,
+             last_run_at timestamptz, updated_at timestamptz,
+             PRIMARY KEY (account_id, region, scenario_id, run_mode)
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    let owner = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('owner', $1, 'verified')")
+        .bind(owner)
+        .execute(&db)
+        .await?;
+
+    let run_id = Uuid::new_v4();
+    let mut run = request(run_id, "completed", 1500);
+    run.rank_score = Some(21000);
+    ingestTrainingRun(&db, None, owner, None, run).await?;
+
+    let rollup: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_array(account_id, region, scenario_id, run_mode, run_count, best_rank_score)
+         FROM trainer_run_region_rollup",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(
+        rollup,
+        json!(["owner", "global", 5, "independent", 1, 21000])
+    );
+    Ok(())
+}
+
 /// Storage that keeps what it is given.
 async fn openRealStorage() -> anyhow::Result<(std::sync::Arc<R2Client>, std::sync::Arc<Files>)> {
     use axum::{body::Bytes, extract::State, http::StatusCode, response::IntoResponse};
