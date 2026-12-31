@@ -333,6 +333,8 @@ pub struct TrainingRunIngestRequest {
     pub turn_log: Option<serde_json::Value>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub source: Option<String>,
     /// Whether Umapyon signed this upload. The sender cannot claim it.
     #[serde(skip)]
     pub is_signed: bool,

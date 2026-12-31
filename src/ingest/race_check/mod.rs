@@ -16,6 +16,12 @@ pub use crate::types::race_check::RaceFinding;
 use crate::types::race_check::{Race, Runner};
 
 const MAX_RUNNERS: usize = 18;
+const SCENARIO_KEYS: [&str; 4] = [
+    "race_scenario",
+    "raceScenario",
+    "simDataBase64",
+    "<SimDataBase64>k__BackingField",
+];
 
 /// The companion names a race by its content, so everyone in the room sends the same ID. Whoever
 /// comes second gets an ID of their own.
@@ -45,23 +51,20 @@ async fn compare(
     replay_id: Uuid,
     race: &Race,
 ) -> Result<(), sqlx::Error> {
-    let own: Vec<&Runner> = race.runners.iter().filter(|runner| runner.is_own).collect();
+    let own_ids: Vec<i64> = race
+        .runners
+        .iter()
+        .filter(|runner| runner.is_own)
+        .map(|runner| runner.veteran)
+        .collect();
     let trainer: Option<String> =
         sqlx::query_scalar("SELECT name FROM trainer WHERE account_id = $1")
             .bind(account_id)
             .fetch_optional(db)
             .await?
             .flatten();
-    let is_theirs =
-        |runner: &&Runner| Some(runner.trainer.trim()) == trainer.as_deref().map(str::trim);
-
-    let mut findings = Vec::new();
-    if own.is_empty() || !own.iter().all(is_theirs) {
-        findings.push(RaceFinding::NotInRace);
-    }
-    if differsFromVeterans(db, account_id, &own).await? {
-        findings.push(RaceFinding::RunnerDiffers);
-    }
+    let veterans = loadVeterans(db, account_id, &own_ids).await?;
+    let findings = checkFindings(race, trainer.as_deref(), &veterans);
 
     let names: Vec<&str> = findings.iter().map(|finding| finding.name()).collect();
     sqlx::query(
@@ -115,23 +118,44 @@ async fn compare(
     Ok(())
 }
 
-/// Whether a runner has other stats than the same veteran in the player's list. They never change.
-async fn differsFromVeterans(
+fn checkFindings(
+    race: &Race,
+    trainer: Option<&str>,
+    veterans: &[(i64, Vec<Option<i32>>)],
+) -> Vec<RaceFinding> {
+    let own: Vec<&Runner> = race.runners.iter().filter(|runner| runner.is_own).collect();
+    let is_theirs = |runner: &&Runner| Some(runner.trainer.trim()) == trainer.map(str::trim);
+
+    let mut findings = Vec::new();
+    if own.is_empty() || !own.iter().all(is_theirs) {
+        findings.push(RaceFinding::NotInRace);
+    }
+    if runnersDifferFromVeterans(&own, veterans) {
+        findings.push(RaceFinding::RunnerDiffers);
+    }
+    findings
+}
+
+async fn loadVeterans(
     db: &PgPool,
     account_id: &str,
-    own: &[&Runner],
-) -> Result<bool, sqlx::Error> {
-    let ids: Vec<i64> = own.iter().map(|runner| runner.veteran).collect();
-    let veterans: Vec<(i64, Vec<Option<i32>>)> = sqlx::query_as(
+    ids: &[i64],
+) -> Result<Vec<(i64, Vec<Option<i32>>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
         "SELECT trained_chara_id, ARRAY[speed, stamina, power, guts, wiz] \
          FROM veteran_characters WHERE account_id = $1 AND trained_chara_id = ANY ($2)",
     )
     .bind(account_id)
-    .bind(&ids)
+    .bind(ids)
     .fetch_all(db)
-    .await?;
+    .await
+}
 
-    Ok(veterans.iter().any(|(id, known)| {
+fn runnersDifferFromVeterans(own: &[&Runner], veterans: &[(i64, Vec<Option<i32>>)]) -> bool {
+    veterans.iter().any(|(id, known)| {
         let is_other = |runner: &&&Runner| {
             let mut pairs = known.iter().zip(runner.stats);
             pairs.any(|(known, seen)| known.is_some_and(|known| i64::from(known) != seen))
@@ -139,11 +163,14 @@ async fn differsFromVeterans(
         own.iter()
             .filter(|runner| runner.veteran == *id)
             .any(|runner| is_other(&runner))
-    }))
+    })
 }
 
-/// `None` for anything but a single race with a recording, such as Team Trials.
 fn readRace(payload: &Value) -> Option<Race> {
+    readSingleRace(payload).or_else(|| readTeamTrials(payload))
+}
+
+fn readSingleRace(payload: &Value) -> Option<Race> {
     let room = payload.get("room_info").unwrap_or(&Value::Null);
     let find = |key: &str| payload.get(key).or_else(|| room.get(key));
     let scenario = find("race_scenario")?.as_str()?.trim();
@@ -151,14 +178,10 @@ fn readRace(payload: &Value) -> Option<Race> {
     if scenario.is_empty() || !(2..=MAX_RUNNERS).contains(&entries.len()) {
         return None;
     }
-    let own_gates: Vec<i64> = payload
-        .get("own_gates")
-        .and_then(Value::as_array)
-        .map(|gates| gates.iter().filter_map(Value::as_i64).collect())
-        .unwrap_or_default();
+    let own_gates = readOwnGates(payload).unwrap_or_default();
     let mut runners = entries
         .iter()
-        .map(|entry| readRunner(entry, &own_gates))
+        .map(|entry| readRunner(entry, |gate| own_gates.contains(&gate)))
         .collect::<Option<Vec<Runner>>>()?;
     runners.sort_by_key(|runner| runner.gate);
 
@@ -184,13 +207,98 @@ fn readRace(payload: &Value) -> Option<Race> {
     })
 }
 
-fn readRunner(entry: &Value, own_gates: &[i64]) -> Option<Runner> {
+fn readTeamTrials(payload: &Value) -> Option<Race> {
+    let root = payload
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(payload);
+    let starts = root.get("race_start_params_array")?.as_array()?;
+    if starts.is_empty() {
+        return None;
+    }
+    let results = root.get("race_result_array").and_then(Value::as_array);
+    let payload_gates = readOwnGates(root).or_else(|| readOwnGates(payload));
+
+    let mut print = Sha256::new();
+    print.update(b"team_trials\0");
+    let mut runners = Vec::new();
+    let mut has_scenario = false;
+
+    for (index, start) in starts.iter().enumerate() {
+        let entries = start.get("race_horse_data_array")?.as_array()?;
+        if !(2..=MAX_RUNNERS).contains(&entries.len()) {
+            return None;
+        }
+        let scenario = results
+            .and_then(|arr| arr.get(index))
+            .and_then(readScenario)
+            .or_else(|| readScenario(start));
+        has_scenario |= scenario.is_some();
+
+        let round_gates = readOwnGates(start).or_else(|| payload_gates.clone());
+        let mut round_runners = entries
+            .iter()
+            .map(|entry| {
+                readRunner(entry, |gate| match round_gates.as_deref() {
+                    Some(gates) => gates.contains(&gate),
+                    None => entry.get("team_id").and_then(Value::as_i64) == Some(1),
+                })
+            })
+            .collect::<Option<Vec<Runner>>>()?;
+        round_runners.sort_by_key(|runner| runner.gate);
+
+        print.update((index as u64).to_le_bytes());
+        let seed = start
+            .get("random_seed")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        print.update(seed.to_le_bytes());
+        for runner in &round_runners {
+            print.update(runner.gate.to_le_bytes());
+            print.update(runner.veteran.to_le_bytes());
+            for stat in runner.stats {
+                print.update(stat.to_le_bytes());
+            }
+        }
+        if let Some(scenario) = scenario {
+            print.update(scenario);
+        }
+        runners.extend(round_runners);
+    }
+
+    if !has_scenario {
+        return None;
+    }
+
+    Some(Race {
+        room: None,
+        print: print.finalize().to_vec(),
+        runners,
+    })
+}
+
+fn readOwnGates(value: &Value) -> Option<Vec<i64>> {
+    value
+        .get("own_gates")
+        .and_then(Value::as_array)
+        .map(|gates| gates.iter().filter_map(Value::as_i64).collect())
+}
+
+fn readScenario(value: &Value) -> Option<&str> {
+    SCENARIO_KEYS
+        .into_iter()
+        .find_map(|key| value.get(key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|scenario| !scenario.is_empty())
+}
+
+fn readRunner(entry: &Value, is_own: impl FnOnce(i64) -> bool) -> Option<Runner> {
     let read = |key: &str| entry.get(key).and_then(Value::as_i64);
     let gate = read("frame_order")?;
     let trainer = entry.get("trainer_name").and_then(Value::as_str);
     Some(Runner {
         gate,
-        is_own: own_gates.contains(&gate),
+        is_own: is_own(gate),
         trainer: trainer.unwrap_or_default().to_owned(),
         veteran: read("trained_chara_id").unwrap_or(0),
         stats: [

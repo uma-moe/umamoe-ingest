@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub use store::{closeTurns, load, noteResult, noteTurns};
+pub use store::{closeTurns, load, noteArchiveResult, noteArchiveTurns, noteResult, noteTurns};
 
 pub use crate::types::run_check::{Finding, RunLog, RunResult, Verdict};
 use crate::types::{
@@ -177,12 +177,37 @@ impl RunLog {
         }
     }
 
+    pub fn observeArchive(
+        &mut self,
+        turns: &[TrainingTurnInput],
+        build: (Option<i32>, &[i32]),
+        fallback_at: DateTime<Utc>,
+    ) {
+        self.observeBuild(build.0, build.1);
+        let mut turns: Vec<&TrainingTurnInput> = turns.iter().collect();
+        turns.sort_by_key(|entry| entry.turn);
+        for entry in turns {
+            self.observe(entry, entry.captured_at.unwrap_or(fallback_at));
+        }
+    }
+
     pub fn judge(&self, result: &RunResult) -> (Verdict, Vec<Finding>) {
+        self.judgeWithRushed(result, true)
+    }
+
+    pub fn judgeArchive(&self, result: &RunResult) -> (Verdict, Vec<Finding>) {
+        self.judgeWithRushed(result, false)
+    }
+
+    fn judgeWithRushed(&self, result: &RunResult, check_rushed: bool) -> (Verdict, Vec<Finding>) {
         let mut findings = self.findings.clone();
+        if !check_rushed {
+            findings.remove(&Finding::Rushed);
+        }
         if self.turn == 0 {
             findings.insert(Finding::TurnsMissing);
         }
-        if self.rushed_turns * 4 > self.turns {
+        if check_rushed && self.rushed_turns * 4 > self.turns {
             findings.insert(Finding::Rushed);
         }
 
@@ -225,6 +250,25 @@ impl RunLog {
         let findings: Vec<Finding> = findings.into_iter().collect();
         (verdict(&findings), findings)
     }
+}
+
+pub fn applyArchiveTurns(
+    existing: RunLog,
+    existing_is_completed: bool,
+    turns: &[TrainingTurnInput],
+    build: (Option<i32>, &[i32]),
+    fallback_at: DateTime<Utc>,
+) -> RunLog {
+    let min_turn = turns.iter().map(|entry| entry.turn).min();
+    let mut log = if !existing_is_completed && min_turn == Some(1) && existing.turn > 0 {
+        let mut fresh = RunLog::default();
+        fresh.observeBuild(existing.card_id, &existing.deck);
+        fresh
+    } else {
+        existing
+    };
+    log.observeArchive(turns, build, fallback_at);
+    log
 }
 
 /// What the checks say about a log that is already stored.

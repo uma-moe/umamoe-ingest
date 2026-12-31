@@ -1672,11 +1672,19 @@ pub fn extractTurnItemsFromTurnLog(turn_log: &serde_json::Value) -> Vec<Training
                 .and_then(|v| v.as_str())
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
+            let payload = if item.get("home").is_none() && item.get("events").is_none() {
+                item.get("payload")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(item)
+                    .clone()
+            } else {
+                item.clone()
+            };
             out.push(TrainingTurnInput {
                 turn: turn_num,
                 capture_id,
                 captured_at,
-                payload: item.clone(),
+                payload,
             });
         }
         return out;
@@ -1718,6 +1726,25 @@ async fn uploadGzipJson(client: &R2Client, key: &str, value: &serde_json::Value)
 
 pub(crate) fn shouldIgnoreRunUpdate(existing_status: Option<&str>, incoming_status: &str) -> bool {
     existing_status == Some("completed") && incoming_status != "completed"
+}
+
+pub(crate) fn mergeLocalArchiveSummary(
+    summary_metrics: serde_json::Value,
+    is_local_archive: bool,
+) -> serde_json::Value {
+    if !is_local_archive {
+        return summary_metrics;
+    }
+    match summary_metrics {
+        serde_json::Value::Object(mut map) => {
+            map.insert(
+                "import_source".to_string(),
+                serde_json::Value::String("local_archive".to_string()),
+            );
+            serde_json::Value::Object(map)
+        }
+        _ => serde_json::json!({ "import_source": "local_archive" }),
+    }
 }
 
 /// Computes exact saved turn numbers, `turn_count`, and `last_turn` without listing R2.
@@ -2249,10 +2276,12 @@ pub async fn ingestTrainingRun(
     r2: Option<&R2Client>,
     user_id: Uuid,
     requested_account: Option<&str>,
-    req: TrainingRunIngestRequest,
+    mut req: TrainingRunIngestRequest,
 ) -> Result<CompanionIngestResponse> {
     let region = normalizeRegion(&req.region)?;
     let status = normalizeRunStatus(req.status.as_deref())?;
+    let is_local_archive = req.source.as_deref() == Some("local_archive");
+    req.summary_metrics = mergeLocalArchiveSummary(req.summary_metrics, is_local_archive);
     validateJsonbSize("final_stats", &req.final_stats, MAX_RUN_FINAL_STATS_BYTES)?;
     validateJsonbSize("deck", &req.deck, MAX_RUN_DECK_BYTES)?;
     validateJsonbSize("parents", &req.parents, MAX_RUN_PARENTS_BYTES)?;
@@ -2304,6 +2333,7 @@ pub async fn ingestTrainingRun(
         }
     }
 
+    let existing_is_completed = existing.as_ref().is_some_and(|e| e.status == "completed");
     let log = match req.run_mode {
         RunMode::Manual => run_check::load(db, &account_id, run_id).await,
         RunMode::Independent => None,
@@ -2321,6 +2351,7 @@ pub async fn ingestTrainingRun(
         r2_size_bytes,
         extracted_turns,
         uploaded_turn_keys,
+        uploaded_turns,
     ) = match req.run_mode {
         RunMode::Manual => {
             let client = r2.ok_or_else(|| {
@@ -2341,18 +2372,26 @@ pub async fn ingestTrainingRun(
                 .unwrap_or_else(|| runTurnsPrefix(&prefix));
             let meta_key = runMetaKey(&prefix);
 
+            let prev_saved_turns = existing
+                .as_ref()
+                .map(|e| e.saved_turns.as_slice())
+                .unwrap_or(&[]);
             let mut total_size = existing.as_ref().and_then(|e| e.r2_size_bytes).unwrap_or(0);
             let mut uploaded_turn_keys = Vec::new();
             let mut extracted_turns = BTreeSet::new();
+            let mut uploaded_turns = Vec::new();
 
             if let Some(turn_log) = req.turn_log.as_ref().filter(|v| !v.is_null()) {
                 let mut turns = extractTurnItemsFromTurnLog(turn_log);
-                if let Some(ref ex) = existing {
-                    run_check::closeTurns(&mut turns, log.as_ref(), &ex.saved_turns, true);
+                if !is_local_archive || existing_is_completed {
+                    if let Some(ref ex) = existing {
+                        run_check::closeTurns(&mut turns, log.as_ref(), &ex.saved_turns, true);
+                    }
                 }
                 for entry in &turns {
                     extracted_turns.insert(entry.turn);
                     let key = runTurnKey(&turns_prefix, entry.turn);
+                    let is_preexisting = prev_saved_turns.contains(&(entry.turn as i16));
                     let turn_doc = serde_json::json!({
                         "v": 2,
                         "run_id": run_id,
@@ -2368,7 +2407,9 @@ pub async fn ingestTrainingRun(
                     match uploadGzipJson(client, &key, &turn_doc).await {
                         Ok(size) => {
                             total_size += size;
-                            uploaded_turn_keys.push(key);
+                            if !is_preexisting {
+                                uploaded_turn_keys.push(key);
+                            }
                         }
                         Err(err) => {
                             for k in uploaded_turn_keys {
@@ -2378,12 +2419,9 @@ pub async fn ingestTrainingRun(
                         }
                     }
                 }
+                uploaded_turns = turns;
             }
 
-            let prev_saved_turns = existing
-                .as_ref()
-                .map(|e| e.saved_turns.as_slice())
-                .unwrap_or(&[]);
             let prev_turn_count = existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
             let prev_last_turn = existing.as_ref().and_then(|e| e.last_turn).unwrap_or(0);
             let reported_turn_count = if extracted_turns.is_empty() {
@@ -2443,6 +2481,7 @@ pub async fn ingestTrainingRun(
                 Some(total_size),
                 extracted_turns,
                 uploaded_turn_keys,
+                uploaded_turns,
             )
         }
         RunMode::Independent => {
@@ -2489,6 +2528,7 @@ pub async fn ingestTrainingRun(
                 None,
                 uploaded_size,
                 BTreeSet::new(),
+                Vec::new(),
                 Vec::new(),
             )
         }
@@ -2796,24 +2836,46 @@ pub async fn ingestTrainingRun(
         }
     };
 
-    if status == "completed" && matches!(outcome, TrainingRunDbOutcome::Written { .. }) {
-        let result = RunResult {
-            stats: [
-                stats.speed,
-                stats.stamina,
-                stats.power,
-                stats.guts,
-                stats.wit,
-            ]
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .and_then(|stats| stats.try_into().ok())
-            .map(|stats: [i16; 5]| stats.map(i32::from)),
-            rating: req.rank_score,
-            card_id: req.card_id,
-            deck: deck_card_ids,
-        };
-        run_check::noteResult(db, run_id, log, &result).await;
+    if matches!(outcome, TrainingRunDbOutcome::Written { .. }) {
+        let log =
+            if is_local_archive && req.run_mode == RunMode::Manual && !uploaded_turns.is_empty() {
+                let build = (req.card_id, deck_card_ids.as_slice());
+                run_check::noteArchiveTurns(
+                    db,
+                    run_id,
+                    log,
+                    existing_is_completed,
+                    &uploaded_turns,
+                    build,
+                    completed_at,
+                )
+                .await
+            } else {
+                log
+            };
+        if status == "completed" {
+            let result = RunResult {
+                stats: [
+                    stats.speed,
+                    stats.stamina,
+                    stats.power,
+                    stats.guts,
+                    stats.wit,
+                ]
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .and_then(|stats| stats.try_into().ok())
+                .map(|stats: [i16; 5]| stats.map(i32::from)),
+                rating: req.rank_score,
+                card_id: req.card_id,
+                deck: deck_card_ids,
+            };
+            if is_local_archive {
+                run_check::noteArchiveResult(db, run_id, log, &result).await;
+            } else {
+                run_check::noteResult(db, run_id, log, &result).await;
+            }
+        }
     }
 
     match outcome {
@@ -4039,6 +4101,7 @@ mod tests {
             turn_log,
             started_at: None,
             completed_at: None,
+            source: None,
             is_signed: false,
         }
     }
@@ -4456,6 +4519,74 @@ mod tests {
         assert!(!shouldIgnoreRunUpdate(Some("in_progress"), "completed"));
         assert!(!shouldIgnoreRunUpdate(Some("abandoned"), "completed"));
         assert!(!shouldIgnoreRunUpdate(None, "abandoned"));
+    }
+
+    #[test]
+    fn localArchiveRequestMergesImportSourceAndUnwrapsTurnPayloads() {
+        let parsed: TrainingRunIngestRequest = serde_json::from_value(serde_json::json!({
+            "scenario_id": 2,
+            "run_mode": "manual",
+            "source": "local_archive",
+            "is_signed": true,
+            "summary_metrics": { "fans": 12000 }
+        }))
+        .unwrap();
+        assert_eq!(parsed.source.as_deref(), Some("local_archive"));
+        assert!(!parsed.is_signed);
+
+        let merged = mergeLocalArchiveSummary(parsed.summary_metrics, true);
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "fans": 12000,
+                "import_source": "local_archive"
+            })
+        );
+        assert_eq!(
+            mergeLocalArchiveSummary(serde_json::json!(null), true),
+            serde_json::json!({ "import_source": "local_archive" })
+        );
+        assert_eq!(
+            mergeLocalArchiveSummary(serde_json::json!([1, 2]), true),
+            serde_json::json!({ "import_source": "local_archive" })
+        );
+        assert_eq!(
+            mergeLocalArchiveSummary(serde_json::json!({ "fans": 5 }), false),
+            serde_json::json!({ "fans": 5 })
+        );
+
+        let wrapped_log = serde_json::json!({
+            "turns": [
+                {
+                    "turn": 1,
+                    "capture_id": "cap-1",
+                    "captured_at": "2026-12-05T00:01:00Z",
+                    "payload": {
+                        "schema": "cygames.single_mode.turn.v1",
+                        "home": { "chara_info": { "speed": 150 } },
+                        "events": []
+                    }
+                },
+                {
+                    "turn": 2,
+                    "captured_at": "2026-12-05T00:01:01Z",
+                    "home": { "chara_info": { "speed": 170 } },
+                    "events": []
+                }
+            ]
+        });
+        let extracted = extractTurnItemsFromTurnLog(&wrapped_log);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].turn, 1);
+        assert_eq!(extracted[0].capture_id.as_deref(), Some("cap-1"));
+        assert!(extracted[0].captured_at.is_some());
+        assert_eq!(extracted[0].payload["home"]["chara_info"]["speed"], 150);
+        assert!(extracted[0].payload.get("payload").is_none());
+        assert_eq!(extracted[1].turn, 2);
+        assert_eq!(extracted[1].payload["home"]["chara_info"]["speed"], 170);
+
+        assert!(!shouldIgnoreRunUpdate(Some("in_progress"), "completed"));
+        assert!(!shouldIgnoreRunUpdate(Some("abandoned"), "completed"));
     }
 
     #[test]
