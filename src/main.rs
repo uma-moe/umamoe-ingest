@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
 
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::sync::Arc;
 use tracing::{info, warn};
 use umamoe_ingest::{
     http::{self, auth::AuthBackend, guards::SigningConfig, AppState},
+    ingest::run_log,
     r2::R2Client,
 };
 
@@ -21,11 +22,16 @@ async fn main() {
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
 
+    // Compiling a query takes far longer than running one that follows an index.
+    let database = database_url
+        .parse::<PgConnectOptions>()
+        .expect("DATABASE_URL must be a PostgreSQL address")
+        .options([("jit", "off")]);
     let db = PgPoolOptions::new()
         .max_connections(8)
         .min_connections(2)
         .acquire_timeout(std::time::Duration::from_secs(5))
-        .connect(&database_url)
+        .connect_with(database)
         .await
         .expect("Failed to connect to database");
 
@@ -76,6 +82,10 @@ async fn main() {
     match signed_from {
         Some(from) => info!("Only uploads signed by Umapyon are taken from {from}"),
         None => info!("COMPANION_SIGNED_FROM is not set; older versions of Umapyon can upload"),
+    }
+
+    if let Some(r2) = &r2 {
+        tokio::spawn(run_log::mergeLogs(db.clone(), r2.clone()));
     }
 
     let state = AppState {

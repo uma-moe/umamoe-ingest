@@ -149,7 +149,6 @@ pub struct ProfileIngestRequest {
     pub comment: Option<String>,
     pub follower_num: Option<i32>,
     pub own_follow_num: Option<i32>,
-    pub fans: Option<i64>,
     pub rank_score: Option<i64>,
     pub team_class: Option<i32>,
     pub best_team_class: Option<i32>,
