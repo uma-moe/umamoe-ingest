@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use umamoe_ingest::{
     http::{self, auth::AuthBackend, guards::SigningConfig, AppState},
-    ingest::run_log,
+    ingest::{career_races, run_log},
     r2::R2Client,
     workdir::{self, WorkDir},
 };
@@ -98,11 +98,20 @@ async fn main() {
     }
     run_log::spawnIdleCareerSweepLoop(db.clone());
 
+    let career_races_enabled = career_races::isCareerRaceIngestEnabledFromEnv();
+    info!(career_races_enabled, "Career race ingest setting loaded");
+
+    if let Some(r2) = &r2 {
+        career_races::spawnCareerRacePackLoop(db.clone(), r2.clone());
+        career_races::spawnDirtyCareerRaceRewriteLoop(db.clone(), r2.clone());
+    }
+
     let state = AppState {
         db,
         auth_backend,
         r2,
         work_dir,
+        career_races_enabled,
         signing,
         crash_webhook_url,
         signed_from,

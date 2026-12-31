@@ -5,6 +5,8 @@ pub(crate) const DEFAULT_REPLAYS_BUCKET: &str = "umamoe-replays";
 pub(crate) const DEFAULT_SHARES_BUCKET: &str = "umamoe-shares";
 pub(crate) const MAX_R2_UNPACKED_BYTES: usize = 64 * 1024 * 1024;
 
+pub type ListedR2Object = (String, Option<chrono::DateTime<chrono::Utc>>);
+
 #[derive(Debug, Error)]
 pub enum R2Error {
     #[error("R2 configuration invalid: {0}")]

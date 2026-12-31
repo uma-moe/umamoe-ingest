@@ -9,6 +9,7 @@ pub use crate::types::ingest::{
     AppError, IngestResponse, Result, VeteranCharacter, VeteranCharacterRow,
 };
 
+pub mod career_races;
 mod character;
 pub mod companion;
 pub mod economy;
