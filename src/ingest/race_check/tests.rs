@@ -228,6 +228,238 @@ async fn aSharedRaceOfSomeoneElseCountsForNobody() {
     site.expect(first, false, &[]).await;
 }
 
+fn teamTrials(rounds: usize) -> Value {
+    let starts: Vec<Value> = (0..rounds)
+        .map(|round| {
+            let base = (round * 3) as i64;
+            let mut horses = Vec::new();
+            for slot in 0..3_i64 {
+                horses.push(json!({
+                    "frame_order": slot + 1,
+                    "team_id": 1,
+                    "trainer_name": TRAINERS[0],
+                    "trained_chara_id": 4000 + base + slot,
+                    "card_id": 100601,
+                    "speed": 1200 + base + slot,
+                    "stamina": 900,
+                    "pow": 1000,
+                    "guts": 500,
+                    "wiz": 800,
+                }));
+            }
+            for slot in 0..3_i64 {
+                horses.push(json!({
+                    "frame_order": slot + 4,
+                    "team_id": 2,
+                    "trainer_name": TRAINERS[1],
+                    "trained_chara_id": 5000 + base + slot,
+                    "card_id": 100701,
+                    "speed": 1150 + base + slot,
+                    "stamina": 850,
+                    "pow": 950,
+                    "guts": 450,
+                    "wiz": 750,
+                }));
+            }
+            for slot in 0..2_i64 {
+                horses.push(json!({
+                    "frame_order": slot + 7,
+                    "team_id": 0,
+                    "trainer_name": "",
+                    "trained_chara_id": 0,
+                    "card_id": 100101,
+                    "speed": 600,
+                    "stamina": 600,
+                    "pow": 600,
+                    "guts": 600,
+                    "wiz": 600,
+                }));
+            }
+            json!({
+                "random_seed": -10 - round as i64,
+                "race_horse_data_array": horses,
+            })
+        })
+        .collect();
+    let results: Vec<Value> = (0..rounds)
+        .map(|round| {
+            json!({
+                "race_scenario": format!("tt-recording-{round}"),
+                "team_total_score": 80_000,
+            })
+        })
+        .collect();
+    json!({
+        "race_start_params_array": starts,
+        "race_result_array": results,
+    })
+}
+
+fn veteranRow(id: i64, speed: i32) -> (i64, Vec<Option<i32>>) {
+    (
+        id,
+        vec![Some(speed), Some(900), Some(1000), Some(500), Some(800)],
+    )
+}
+
+#[test]
+fn teamTrialsParsesAcrossRoundsWithoutARoom() {
+    let payload = teamTrials(5);
+    let parsed = readRace(&payload).unwrap();
+    assert_eq!(parsed.room, None);
+    assert_eq!(parsed.runners.len(), 40);
+    assert_eq!(
+        parsed.runners.iter().filter(|runner| runner.is_own).count(),
+        15
+    );
+
+    let mut reordered = payload.clone();
+    reordered["race_start_params_array"][2]["race_horse_data_array"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    assert_eq!(readRace(&reordered).unwrap().print, parsed.print);
+
+    for (path, value) in [
+        ("/race_result_array/4/race_scenario", json!("other")),
+        ("/race_start_params_array/1/random_seed", json!(99)),
+        (
+            "/race_start_params_array/3/race_horse_data_array/0/speed",
+            json!(1400),
+        ),
+        (
+            "/race_start_params_array/0/race_horse_data_array/0/trained_chara_id",
+            json!(9999),
+        ),
+    ] {
+        let mut mutated = payload.clone();
+        *mutated.pointer_mut(path).unwrap() = value;
+        assert_ne!(readRace(&mutated).unwrap().print, parsed.print, "{path}");
+    }
+
+    let wrapped = json!({ "data": payload });
+    assert_eq!(readRace(&wrapped).unwrap().print, parsed.print);
+
+    let mut scenario_on_start = teamTrials(2);
+    scenario_on_start["race_result_array"] = json!([{"team_total_score": 80_000}, {}]);
+    scenario_on_start["race_start_params_array"][0]["race_scenario"] = json!("start-recording");
+    assert!(readRace(&scenario_on_start).is_some());
+
+    let mut no_scenario = teamTrials(2);
+    no_scenario["race_result_array"] = json!([{"race_scenario": ""}, {}]);
+    assert_eq!(readRace(&no_scenario), None);
+
+    let mut custom_gates = teamTrials(1);
+    custom_gates["race_start_params_array"][0]["own_gates"] = json!([4, 5, 6]);
+    let parsed_gates = readRace(&custom_gates).unwrap();
+    let own_gates: Vec<i64> = parsed_gates
+        .runners
+        .iter()
+        .filter(|runner| runner.is_own)
+        .map(|runner| runner.gate)
+        .collect();
+    assert_eq!(own_gates, vec![4, 5, 6]);
+}
+
+#[test]
+fn cleanTeamTrialsHasNoFindings() {
+    let mut payload = teamTrials(3);
+    payload["race_start_params_array"][0]["race_horse_data_array"][3]["trained_chara_id"] =
+        json!(4000);
+    payload["race_start_params_array"][0]["race_horse_data_array"][3]["speed"] = json!(1999);
+    let race = readRace(&payload).unwrap();
+    let veterans: Vec<(i64, Vec<Option<i32>>)> = (0..9)
+        .map(|slot| veteranRow(4000 + slot, 1200 + slot as i32))
+        .collect();
+
+    assert_eq!(
+        checkFindings(&race, Some("Tunnelblick "), &veterans),
+        vec![]
+    );
+}
+
+#[test]
+fn teamTrialsDetectsMismatchedVeteranStats() {
+    let mut payload = teamTrials(3);
+    payload["race_start_params_array"][2]["race_horse_data_array"][1]["speed"] = json!(1600);
+    let race = readRace(&payload).unwrap();
+    let veterans = vec![veteranRow(4007, 1207)];
+
+    assert_eq!(
+        checkFindings(&race, Some(TRAINERS[0]), &veterans),
+        vec![RaceFinding::RunnerDiffers]
+    );
+}
+
+#[test]
+fn teamTrialsDetectsWrongTrainer() {
+    let race = readRace(&teamTrials(2)).unwrap();
+    assert_eq!(
+        checkFindings(&race, Some(TRAINERS[1]), &[]),
+        vec![RaceFinding::NotInRace]
+    );
+    assert_eq!(
+        checkFindings(&race, Some(TRAINERS[2]), &[]),
+        vec![RaceFinding::NotInRace]
+    );
+    assert_eq!(
+        checkFindings(&race, None, &[]),
+        vec![RaceFinding::NotInRace]
+    );
+
+    let mut tampered = teamTrials(2);
+    tampered["race_start_params_array"][1]["race_horse_data_array"][2]["trainer_name"] =
+        json!(TRAINERS[2]);
+    let tampered_race = readRace(&tampered).unwrap();
+    assert_eq!(
+        checkFindings(&tampered_race, Some(TRAINERS[0]), &[]),
+        vec![RaceFinding::NotInRace]
+    );
+
+    let mut empty_gates = teamTrials(1);
+    empty_gates["own_gates"] = json!([]);
+    let empty_race = readRace(&empty_gates).unwrap();
+    assert_eq!(
+        checkFindings(&empty_race, Some(TRAINERS[0]), &[]),
+        vec![RaceFinding::NotInRace]
+    );
+
+    let mut both = teamTrials(2);
+    both["race_start_params_array"][0]["race_horse_data_array"][0]["speed"] = json!(1600);
+    let both_race = readRace(&both).unwrap();
+    assert_eq!(
+        checkFindings(&both_race, Some(TRAINERS[1]), &[veteranRow(4000, 1200)]),
+        vec![RaceFinding::NotInRace, RaceFinding::RunnerDiffers]
+    );
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn teamTrialsWritesFindingsWithoutARoom() {
+    let site = Site::open().await;
+    site.veteran(0, 4000, Some(1200)).await;
+    site.veteran(0, 4004, Some(1204)).await;
+    site.veteran(0, 5000, Some(1)).await;
+
+    let clean = site.upload(0, &teamTrials(2)).await;
+    site.expect(clean, false, &[]).await;
+    let room: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT race_room FROM race_replays WHERE replay_id = $1")
+            .bind(clean)
+            .fetch_one(&site.db)
+            .await
+            .unwrap();
+    assert_eq!(room, None);
+
+    let mut forged = teamTrials(2);
+    forged["race_start_params_array"][1]["race_horse_data_array"][1]["speed"] = json!(1600);
+    let forged_id = site.upload(0, &forged).await;
+    site.expect(forged_id, false, &["runner_differs"]).await;
+
+    let stolen_id = site.upload(1, &teamTrials(2)).await;
+    site.expect(stolen_id, false, &["not_in_race"]).await;
+}
+
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn ownRunnersHaveToBeOwnVeterans() {

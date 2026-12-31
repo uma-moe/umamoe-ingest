@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{types::Json, PgPool};
 use uuid::Uuid;
 
-use super::{Finding, RunLog, RunResult, Verdict, COPIED_PRINTS};
+use super::{applyArchiveTurns, Finding, RunLog, RunResult, Verdict, COPIED_PRINTS};
 use crate::types::companion::TrainingTurnInput;
 
 /// `None` if the log cannot be read. The upload then works as before, only without a check.
@@ -60,9 +60,28 @@ pub async fn noteTurns(
         log.observe(entry, seen_at);
     }
 
+    storeLog(db, run_id, &log).await;
+}
+
+pub async fn noteArchiveTurns(
+    db: &PgPool,
+    run_id: Uuid,
+    log: Option<RunLog>,
+    existing_is_completed: bool,
+    turns: &[TrainingTurnInput],
+    build: (Option<i32>, &[i32]),
+    fallback_at: DateTime<Utc>,
+) -> Option<RunLog> {
+    let log = log?;
+    let log = applyArchiveTurns(log, existing_is_completed, turns, build, fallback_at);
+    storeLog(db, run_id, &log).await;
+    Some(log)
+}
+
+async fn storeLog(db: &PgPool, run_id: Uuid, log: &RunLog) {
     let stored = sqlx::query("UPDATE training_runs SET log_check = $2 WHERE run_id = $1")
         .bind(run_id)
-        .bind(Json(&log))
+        .bind(Json(log))
         .execute(db)
         .await;
     if let Err(error) = stored {
@@ -74,7 +93,16 @@ pub async fn noteResult(db: &PgPool, run_id: Uuid, log: Option<RunLog>, result: 
     let Some(log) = log else {
         return;
     };
-    if let Err(error) = storeVerdict(db, run_id, &log, result).await {
+    if let Err(error) = storeVerdict(db, run_id, &log, result, true).await {
+        tracing::warn!(%error, %run_id, "could not store the verdict of a run");
+    }
+}
+
+pub async fn noteArchiveResult(db: &PgPool, run_id: Uuid, log: Option<RunLog>, result: &RunResult) {
+    let Some(log) = log else {
+        return;
+    };
+    if let Err(error) = storeVerdict(db, run_id, &log, result, false).await {
         tracing::warn!(%error, %run_id, "could not store the verdict of a run");
     }
 }
@@ -84,8 +112,13 @@ async fn storeVerdict(
     run_id: Uuid,
     log: &RunLog,
     result: &RunResult,
+    check_rushed: bool,
 ) -> Result<(), sqlx::Error> {
-    let (_, mut findings) = log.judge(result);
+    let (_, mut findings) = if check_rushed {
+        log.judge(result)
+    } else {
+        log.judgeArchive(result)
+    };
     if isCopy(db, run_id, &log.prints).await? {
         findings.push(Finding::Copied);
     }

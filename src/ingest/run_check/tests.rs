@@ -514,6 +514,168 @@ fn aStoredTurnIsClosed() {
     assert_eq!(open(&[3], &[1, 2, 4], false), [3], "a gap can be filled");
 }
 
+#[test]
+fn localArchiveMultiTurnBatchPassesWithoutRushed() {
+    let career = Career::play(21);
+    let completed_at = at(TURNS, 30);
+    let mut batch_turns = career.turns.clone();
+    for entry in &mut batch_turns {
+        entry.captured_at = None;
+    }
+    batch_turns.reverse();
+
+    let log = applyArchiveTurns(
+        RunLog::default(),
+        false,
+        &batch_turns,
+        (Some(100601), &DECK),
+        completed_at,
+    );
+    let result = career.result();
+    assert_eq!(
+        log.judge(&result),
+        (Verdict::Incomplete, vec![Finding::Rushed])
+    );
+    assert_eq!(log.judgeArchive(&result), (Verdict::Passed, Vec::new()));
+
+    let mut rapid_turns = career.turns.clone();
+    for (index, entry) in rapid_turns.iter_mut().enumerate() {
+        entry.captured_at = Some(at(1, 0) + TimeDelta::seconds(index as i64));
+    }
+    let rapid_log = applyArchiveTurns(
+        RunLog::default(),
+        false,
+        &rapid_turns,
+        (Some(100601), &DECK),
+        completed_at,
+    );
+    assert_eq!(
+        rapid_log.judgeArchive(&result),
+        (Verdict::Passed, Vec::new())
+    );
+}
+
+#[test]
+fn localArchiveTamperedGainsStillFail() {
+    let completed_at = at(TURNS, 30);
+
+    let mut boosted = Career::play(22);
+    for turn in boosted.turns.iter_mut().filter(|turn| turn.turn > 40) {
+        let speed = &mut trainee(turn)["speed"];
+        *speed = json!(speed.as_i64().unwrap() + 400);
+        trainee(turn)["max_speed"] = json!(9999);
+        for event in turn.payload["events"].as_array_mut().unwrap() {
+            let speed = &mut event["data"]["chara_info"]["speed"];
+            *speed = json!(speed.as_i64().unwrap() + 400);
+            event["data"]["chara_info"]["max_speed"] = json!(9999);
+        }
+    }
+    boosted.stats[0] += 400;
+    let boosted_log = applyArchiveTurns(
+        RunLog::default(),
+        false,
+        &boosted.turns,
+        (Some(100601), &DECK),
+        completed_at,
+    );
+    let (verdict, findings) = boosted_log.judgeArchive(&boosted.result());
+    assert_eq!(verdict, Verdict::Failed);
+    assert!(findings.contains(&Finding::GainTooBig));
+    assert!(!findings.contains(&Finding::Rushed));
+
+    let unexplained = raised(23, 20);
+    let unexplained_log = applyArchiveTurns(
+        RunLog::default(),
+        false,
+        &unexplained.turns,
+        (Some(100601), &DECK),
+        completed_at,
+    );
+    assert_eq!(
+        unexplained_log.judgeArchive(&unexplained.result()),
+        (Verdict::Failed, vec![Finding::GainsUnexplained])
+    );
+
+    let clean = Career::play(24);
+    let clean_log = applyArchiveTurns(
+        RunLog::default(),
+        false,
+        &clean.turns,
+        (Some(100601), &DECK),
+        completed_at,
+    );
+    let bad_rating = RunResult {
+        rating: Some(99_999),
+        ..clean.result()
+    };
+    assert_eq!(
+        clean_log.judgeArchive(&bad_rating),
+        (Verdict::Failed, vec![Finding::RatingWrong])
+    );
+
+    let mut bad_deck = clean.result();
+    bad_deck.deck[0] = 30099;
+    assert_eq!(
+        clean_log.judgeArchive(&bad_deck),
+        (Verdict::Failed, vec![Finding::BuildChanged])
+    );
+}
+
+#[test]
+fn localArchiveUpgradesIncompleteLogWhileGuardingBuild() {
+    let career = Career::play(25);
+    let completed_at = at(TURNS, 30);
+
+    let mut partial = RunLog::default();
+    partial.observeBuild(Some(100601), &DECK);
+    for entry in &career.turns[1..30] {
+        partial.observe(entry, at(entry.turn, 2));
+    }
+    assert!(partial.findings.contains(&Finding::StartedLate));
+
+    let upgraded = applyArchiveTurns(
+        partial.clone(),
+        false,
+        &career.turns,
+        (Some(100601), &DECK),
+        completed_at,
+    );
+    assert_eq!(
+        upgraded.judgeArchive(&career.result()),
+        (Verdict::Passed, Vec::new())
+    );
+
+    let mut other_deck = DECK;
+    other_deck[0] = 30099;
+    let swapped = applyArchiveTurns(
+        partial,
+        false,
+        &career.turns,
+        (Some(100601), &other_deck),
+        completed_at,
+    );
+    let (verdict, findings) = swapped.judgeArchive(&career.result());
+    assert_eq!(verdict, Verdict::Failed);
+    assert!(findings.contains(&Finding::BuildChanged));
+
+    let mut first_half = RunLog::default();
+    first_half.observeBuild(Some(100601), &DECK);
+    for entry in &career.turns[..30] {
+        first_half.observe(entry, at(entry.turn, 2));
+    }
+    let continued = applyArchiveTurns(
+        first_half,
+        false,
+        &career.turns[30..],
+        (Some(100601), &DECK),
+        completed_at,
+    );
+    assert_eq!(
+        continued.judgeArchive(&career.result()),
+        (Verdict::Passed, Vec::new())
+    );
+}
+
 /// The columns come from the backend's migrations.
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]

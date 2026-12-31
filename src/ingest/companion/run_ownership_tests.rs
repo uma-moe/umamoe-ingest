@@ -436,3 +436,136 @@ async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
     assert_eq!(due().await?, (false, true));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn localArchiveUpgradesInProgressAndAbandonedRuns() -> anyhow::Result<()> {
+    let (db, storage) = (openDb().await?, openStorage().await?);
+    sqlx::raw_sql(
+        "ALTER TABLE training_runs
+             ADD COLUMN created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+             ADD COLUMN log_check jsonb,
+             ADD COLUMN log_verdict text,
+             ADD COLUMN log_findings text[],
+             ADD COLUMN log_prints int[];
+         CREATE TEMP TABLE trainer_run_region_rollup (
+             account_id varchar, region varchar, scenario_id int, run_mode varchar,
+             run_count bigint, best_rank_score bigint, rank_score_sum bigint,
+             total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
+             blue_3star_count bigint, blue_recorded_count bigint,
+             pink_3star_count bigint, pink_recorded_count bigint,
+             last_run_at timestamptz, updated_at timestamptz,
+             PRIMARY KEY (account_id, region, scenario_id, run_mode)
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('owner', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let turn_payload = |turn: i32, speed: i32, with_event: bool| {
+        let chara = json!({
+            "speed": speed, "stamina": 120, "power": 120, "guts": 120, "wiz": 120,
+            "max_speed": 1400, "max_stamina": 1400, "max_power": 1400, "max_guts": 1400,
+            "max_wiz": 1400, "fans": 1, "skill_point": 100,
+            "skill_array": [{"skill_id": 100061, "level": 2}]
+        });
+        let events = if with_event {
+            json!([{"data": {"chara_info": chara}}])
+        } else {
+            json!([])
+        };
+        json!({
+            "turn": turn,
+            "payload": {
+                "schema": "cygames.single_mode.turn.v1",
+                "home": {
+                    "single_mode_load_common": {
+                        "chara_info": chara,
+                        "home_info": {
+                            "command_info_array": [{
+                                "command_id": 101,
+                                "params_inc_dec_info_array": [{"target_type": 1, "value": 20}],
+                                "training_partner_array": [1, 2]
+                            }]
+                        }
+                    }
+                },
+                "events": events
+            }
+        })
+    };
+
+    for initial_status in ["in_progress", "abandoned"] {
+        let run_id = Uuid::new_v4();
+        let mut initial: crate::types::companion::TrainingRunTurnsIngestRequest =
+            serde_json::from_value(json!({
+                "run_id": run_id,
+                "scenario_id": 5,
+                "card_id": 100601,
+                "deck": [30025, 30028],
+                "turn": 1,
+                "payload": turn_payload(1, 150, false)["payload"]
+            }))?;
+        initial.is_signed = true;
+        ingestTrainingRunTurns(&db, Some(&storage), user, None, initial).await?;
+        if initial_status == "abandoned" {
+            sqlx::query("UPDATE training_runs SET status = 'abandoned' WHERE run_id = $1")
+                .bind(run_id)
+                .execute(&db)
+                .await?;
+        }
+
+        let mut archive: TrainingRunIngestRequest = serde_json::from_value(json!({
+            "run_id": run_id,
+            "scenario_id": 5,
+            "card_id": 100601,
+            "run_mode": "manual",
+            "status": "completed",
+            "rank_score": 1000,
+            "final_stats": {"speed": 170, "stamina": 120, "power": 120, "guts": 120, "wit": 120},
+            "deck": [30025, 30028],
+            "summary_metrics": {"fans": 500},
+            "source": "local_archive",
+            "turn_log": {
+                "turns": [
+                    turn_payload(1, 150, false),
+                    turn_payload(2, 170, true)
+                ]
+            }
+        }))?;
+        archive.is_signed = true;
+        ingestTrainingRun(&db, Some(&storage), user, None, archive).await?;
+
+        let row: Value = sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                 'status', status,
+                 'signed', signed,
+                 'turn_count', turn_count,
+                 'rank_score', rank_score,
+                 'import_source', summary_metrics->>'import_source',
+                 'fans', summary_metrics->'fans',
+                 'has_compaction', compaction_due IS NOT NULL,
+                 'log_verdict', log_verdict,
+                 'log_findings', log_findings
+             ) FROM training_runs WHERE run_id = $1",
+        )
+        .bind(run_id)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(row["status"], "completed", "{initial_status}");
+        assert_eq!(row["signed"], true, "{initial_status}");
+        assert_eq!(row["turn_count"], 2, "{initial_status}");
+        assert_eq!(row["rank_score"], 1000, "{initial_status}");
+        assert_eq!(row["import_source"], "local_archive", "{initial_status}");
+        assert_eq!(row["fans"], 500, "{initial_status}");
+        assert_eq!(row["has_compaction"], true, "{initial_status}");
+        assert_eq!(row["log_verdict"], "passed", "{initial_status}");
+        assert_eq!(row["log_findings"], json!([]), "{initial_status}");
+    }
+    Ok(())
+}
