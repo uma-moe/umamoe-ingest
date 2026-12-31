@@ -30,7 +30,7 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /usr/sbin/nologin appuser
+    && useradd --uid 10001 --create-home --shell /usr/sbin/nologin appuser
 
 COPY --from=builder /app/bin/ /usr/local/bin/
 

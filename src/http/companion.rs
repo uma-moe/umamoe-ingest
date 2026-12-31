@@ -191,6 +191,7 @@ pub async fn raceReplay(
     companion::ingestRaceReplay(
         &state.db,
         state.r2.as_deref(),
+        Some(&state.work_dir),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
@@ -546,6 +547,7 @@ async fn executeBatchItem(
             let resp = companion::ingestRaceReplay(
                 &state.db,
                 state.r2.as_deref(),
+                Some(&state.work_dir),
                 user_id,
                 account_id,
                 req,
@@ -869,6 +871,7 @@ mod tests {
             db: sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             auth_backend: AuthBackend::fromEnv(),
             r2: None,
+            work_dir: crate::workdir::WorkDir::disabled(),
             signing: SigningConfig::default(),
             crash_webhook_url: None,
             signed_from: None,

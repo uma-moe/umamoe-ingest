@@ -259,6 +259,9 @@ jobs:
           if [ -n "$companion_env_file" ] && [ -s "$companion_env_file" ]; then
             docker_args+=(--env-file "$companion_env_file")
           fi
+          if [ -d "/mnt/storagebox-umapyon" ]; then
+            docker_args+=(--mount "type=bind,source=/mnt/storagebox-umapyon,target=/mnt/storagebox-umapyon,bind-propagation=rslave")
+          fi
           docker run "${docker_args[@]}" "$image_tag"
           rm -f "$companion_env_file"
 
@@ -455,6 +458,9 @@ jobs:
           )
           if [ -n "$companion_env_file" ] && [ -s "$companion_env_file" ]; then
             docker_args+=(--env-file "$companion_env_file")
+          fi
+          if [ -d "/mnt/storagebox-umapyon" ]; then
+            docker_args+=(--mount "type=bind,source=/mnt/storagebox-umapyon,target=/mnt/storagebox-umapyon,bind-propagation=rslave")
           fi
           docker run "${docker_args[@]}" "$image_tag"
           rm -f "$companion_env_file"

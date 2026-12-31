@@ -1,0 +1,45 @@
+{
+  "room_info": {
+    "room_id": 9001001,
+    "random_seed": 1234567,
+    "race_course_set": {
+      "id": 10504
+    },
+    "sub_weather": 2
+  },
+  "race_horse_data_array": [
+    {
+      "frame_order": 1,
+      "trainer_name": "SyntheticTrainerA",
+      "card_id": 100101,
+      "speed": 1500,
+      "stamina": 1100,
+      "power": 1300,
+      "guts": 900,
+      "wiz": 1200,
+      "running_style": 2,
+      "skill_array": [
+        { "skill_id": 200331, "level": 1 },
+        { "skill_id": 201352, "level": 3 }
+      ],
+      "unknown_future_field": {
+        "flag": true,
+        "tags": ["synthetic", "fixture"]
+      }
+    },
+    {
+      "frame_order": 2,
+      "trainer_name": "SyntheticTrainerB",
+      "card_id": 100601,
+      "speed": 1480,
+      "stamina": 1120,
+      "power": 1250,
+      "guts": 880,
+      "wiz": 1180,
+      "running_style": 3,
+      "skill_array": [
+        { "skill_id": 100011, "level": 5 }
+      ]
+    }
+  ]
+}

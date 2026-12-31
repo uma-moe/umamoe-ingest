@@ -247,7 +247,7 @@ async fn onlyRecordsWithoutAnyUnsignedUploadAreSigned() -> anyhow::Result<()> {
             let mut replay: crate::types::companion::RaceReplayIngestRequest =
                 serde_json::from_value(json!({"replay_id": replay_id, "replay_payload": {}}))?;
             replay.is_signed = is_signed;
-            ingestRaceReplay(&db, None, user, None, replay).await?;
+            ingestRaceReplay(&db, None, None, user, None, replay).await?;
         }
         assert_eq!(
             isSigned("race_replays", "replay_id", replay_id).await?,
@@ -567,5 +567,186 @@ async fn localArchiveUpgradesInProgressAndAbandonedRuns() -> anyhow::Result<()> 
         assert_eq!(row["log_verdict"], "passed", "{initial_status}");
         assert_eq!(row["log_findings"], json!([]), "{initial_status}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<()> {
+    use crate::ingest::replay_setup::unpackSetup;
+    use crate::types::workdir::WORK_DIR_SENTINEL;
+    use crate::workdir::WorkDir;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let db = openDb().await?;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE race_dictionaries (
+             dictionary_id smallint PRIMARY KEY,
+             data bytea NOT NULL,
+             created_at timestamptz NOT NULL DEFAULT NOW()
+         );
+         CREATE TEMP TABLE race_setups (
+             replay_id uuid PRIMARY KEY,
+             format smallint NOT NULL,
+             dictionary_id smallint REFERENCES race_dictionaries (dictionary_id),
+             setup bytea NOT NULL
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    type CapturedPut = (String, Option<String>, Option<String>);
+    let captured_puts: Arc<Mutex<Vec<CapturedPut>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_puts);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    tokio::spawn(async move {
+        let app = axum::Router::new().fallback(
+            move |method: axum::http::Method,
+                  uri: axum::http::Uri,
+                  headers: axum::http::HeaderMap| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    if method == axum::http::Method::PUT {
+                        let ct = headers
+                            .get(axum::http::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let ce = headers
+                            .get(axum::http::header::CONTENT_ENCODING)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push((uri.path().to_string(), ct, ce));
+                    }
+                    axum::http::StatusCode::OK
+                }
+            },
+        );
+        axum::serve(listener, app).await
+    });
+    let r2 = R2Client::forTests(R2Config {
+        endpoint: format!("http://{host}"),
+        host,
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        runs_bucket: "runs".into(),
+        replays_bucket: "replays".into(),
+        crashes_bucket: "crashes".into(),
+    });
+
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('123456789', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let root = std::env::temp_dir().join(format!("umamoe-ingest-replay-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    std::fs::File::create(root.join(WORK_DIR_SENTINEL))?;
+    let work_dir = WorkDir::new(
+        Some(root.clone()),
+        Duration::from_secs(2),
+        Duration::from_secs(30),
+    );
+
+    let replay_id = Uuid::new_v4();
+    let req: crate::types::companion::RaceReplayIngestRequest = serde_json::from_value(json!({
+        "replay_id": replay_id,
+        "race_kind": "cm",
+        "cm_id": 24,
+        "replay_payload": {
+            "room_info": { "room_id": 1001, "random_seed": 42, "race_scenario": "fake_scenario" },
+            "race_horse_data_array": [{ "frame_order": 1, "card_id": 100101, "unknown_runner_tag": "x" }]
+        }
+    }))?;
+    let resp = ingestRaceReplay(
+        &db,
+        Some(&r2),
+        Some(&work_dir),
+        user,
+        Some("123456789"),
+        req,
+    )
+    .await?;
+    let key = resp.r2_key.as_deref().unwrap();
+    assert!(key.ends_with(".json.zst"));
+    assert!(captured_puts.lock().unwrap().is_empty());
+    assert!(work_dir.readBytes("replays", key).await?.is_some());
+
+    let (format, dict_id, packed): (i16, Option<i16>, Vec<u8>) =
+        sqlx::query_as("SELECT format, dictionary_id, setup FROM race_setups WHERE replay_id = $1")
+            .bind(replay_id)
+            .fetch_one(&db)
+            .await?;
+    let setup_json: Value =
+        sqlx::query_scalar("SELECT setup_json FROM race_replays WHERE replay_id = $1")
+            .bind(replay_id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(dict_id, None);
+    assert_eq!(unpackSetup(format, &packed, None)?, setup_json);
+
+    let disabled_resp = ingestRaceReplay(
+        &db,
+        Some(&r2),
+        None,
+        user,
+        Some("123456789"),
+        serde_json::from_value(json!({
+            "replay_id": Uuid::new_v4(),
+            "race_kind": "cm",
+            "replay_payload": {
+                "room_info": { "room_id": 1002, "random_seed": 43, "race_scenario": "fake" },
+                "race_horse_data_array": []
+            }
+        }))?,
+    )
+    .await?;
+    assert!(disabled_resp
+        .r2_key
+        .as_deref()
+        .unwrap()
+        .ends_with(".json.gz"));
+    {
+        let puts = captured_puts.lock().unwrap();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].1.as_deref(), Some("application/json"));
+        assert_eq!(puts[0].2.as_deref(), Some("gzip"));
+    }
+
+    std::fs::remove_file(root.join(WORK_DIR_SENTINEL))?;
+    let fallback_resp = ingestRaceReplay(
+        &db,
+        Some(&r2),
+        Some(&work_dir),
+        user,
+        Some("123456789"),
+        serde_json::from_value(json!({
+            "replay_id": Uuid::new_v4(),
+            "race_kind": "cm",
+            "replay_payload": {
+                "room_info": { "room_id": 1003, "random_seed": 44, "race_scenario": "fake" },
+                "race_horse_data_array": []
+            }
+        }))?,
+    )
+    .await?;
+    assert!(fallback_resp
+        .r2_key
+        .as_deref()
+        .unwrap()
+        .ends_with(".json.zst"));
+    {
+        let puts = captured_puts.lock().unwrap();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(puts[1].1.as_deref(), Some("application/zstd"));
+        assert_eq!(puts[1].2.as_deref(), None);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
