@@ -204,12 +204,12 @@ pub async fn ingestEconomy(
                 account_id, region,
                 carats_free, carats_paid, monies, support_points, friend_points, club_points,
                 tp, max_tp, tp_max_recovery_time, rp, max_rp, rp_max_recovery_time,
-                fans, items_json, observed_at, updated_at
+                items_json, observed_at, updated_at
             ) VALUES (
                 $1, $2,
                 $3, $4, $5, $6, $7, $8,
                 $9, $10, $11, $12, $13, $14,
-                $15, $16, $17, NOW()
+                $15, $16, NOW()
             )
             ON CONFLICT (account_id, region) DO UPDATE SET
                 carats_free = COALESCE(EXCLUDED.carats_free, trainer_economy_balances.carats_free),
@@ -224,7 +224,6 @@ pub async fn ingestEconomy(
                 rp = COALESCE(EXCLUDED.rp, trainer_economy_balances.rp),
                 max_rp = COALESCE(EXCLUDED.max_rp, trainer_economy_balances.max_rp),
                 rp_max_recovery_time = COALESCE(EXCLUDED.rp_max_recovery_time, trainer_economy_balances.rp_max_recovery_time),
-                fans = COALESCE(EXCLUDED.fans, trainer_economy_balances.fans),
                 items_json = CASE
                     WHEN octet_length((trainer_economy_balances.items_json || EXCLUDED.items_json)::text) <= 4096
                         THEN trainer_economy_balances.items_json || EXCLUDED.items_json
@@ -248,7 +247,6 @@ pub async fn ingestEconomy(
         .bind(balances.rp)
         .bind(balances.max_rp)
         .bind(balances.rp_max_recovery_time)
-        .bind(balances.fans)
         .bind(&items_json)
         .bind(observed_at)
         .execute(&mut *tx)
@@ -455,5 +453,95 @@ mod tests {
             .collect();
         let capped = appendCappedCaratDeltas(&serde_json::json!([]), &deltas);
         assert!(capped.as_array().unwrap().len() <= MAX_ECONOMY_CARAT_DELTAS);
+    }
+
+    #[test]
+    fn acceptsBalanceFansFieldAndValidatesRequest() {
+        let req: EconomyIngestRequest = serde_json::from_value(serde_json::json!({
+            "capture_id": "cap-fans-1",
+            "day": "2026-12-30",
+            "region": "global",
+            "kind": "snapshot",
+            "balances": {
+                "carats_free": 1200,
+                "fans": 987654,
+                "items": { "32": 4 }
+            }
+        }))
+        .unwrap();
+
+        assert!(validateEconomyRequest(&req).is_ok());
+        assert_eq!(req.balances.as_ref().and_then(|b| b.fans), Some(987654));
+    }
+
+    #[tokio::test]
+    #[ignore = "uses temporary tables in a local PostgreSQL database"]
+    async fn economyUploadAcceptsFansWithoutWritingBalanceFans() -> anyhow::Result<()> {
+        let connection: sqlx::postgres::PgConnectOptions =
+            std::env::var("ACCOUNT_TEST_DATABASE_URL")?.parse()?;
+        anyhow::ensure!(matches!(
+            connection.get_host(),
+            "localhost" | "127.0.0.1" | "::1"
+        ));
+
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(connection)
+            .await?;
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE linked_accounts(account_id text, user_id uuid, verification_status text);
+             CREATE TEMP TABLE companion_sync_prefs(account_id text, sync_economy boolean);
+             CREATE TEMP TABLE trainer_economy_captures(
+                 account_id varchar, region varchar, capture_id varchar, observed_at timestamptz,
+                 PRIMARY KEY (account_id, region, capture_id)
+             );
+             CREATE TEMP TABLE trainer_economy_balances(
+                 account_id varchar, region varchar,
+                 carats_free bigint, carats_paid bigint, monies bigint, support_points bigint,
+                 friend_points bigint, club_points bigint, tp int, max_tp int,
+                 tp_max_recovery_time bigint, rp int, max_rp int, rp_max_recovery_time bigint,
+                 fans bigint, items_json jsonb, observed_at timestamptz, updated_at timestamptz,
+                 PRIMARY KEY (account_id, region)
+             );
+             INSERT INTO trainer_economy_balances (account_id, region, carats_free, fans, items_json, observed_at, updated_at)
+             VALUES ('known', 'global', 100, 5000, '{}'::jsonb, NOW(), NOW());",
+        )
+        .execute(&db)
+        .await?;
+
+        let user = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO linked_accounts VALUES ('known', $1, 'verified'), ('fresh', $1, 'verified')",
+        )
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+        for (account_id, capture_id) in [("known", "cap-known"), ("fresh", "cap-fresh")] {
+            let req: EconomyIngestRequest = serde_json::from_value(serde_json::json!({
+                "capture_id": capture_id,
+                "day": "2026-12-30",
+                "region": "global",
+                "kind": "snapshot",
+                "balances": {
+                    "carats_free": 2500,
+                    "fans": 99999,
+                    "items": { "32": 4 }
+                }
+            }))?;
+            ingestEconomy(&db, user, Some(account_id), req).await?;
+        }
+
+        let stored: serde_json::Value = sqlx::query_scalar(
+            "SELECT jsonb_agg(jsonb_build_array(account_id, carats_free, fans) ORDER BY account_id)
+             FROM trainer_economy_balances",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(
+            stored,
+            serde_json::json!([["fresh", 2500, null], ["known", 2500, 5000]])
+        );
+        Ok(())
     }
 }

@@ -1844,39 +1844,6 @@ async fn incrementRunRollup(
 
     sqlx::query(
         r#"
-        INSERT INTO trainer_run_analytics_rollup (
-            account_id, scenario_id, run_mode, run_count, best_rank_score,
-            rank_score_sum, total_sparks_3star, luck_score_sum, luck_score_count,
-            last_run_at, updated_at
-        ) VALUES (
-            $1, $2, $3, 1, $4,
-            $4, $5, $6, $7,
-            $8, NOW()
-        )
-        ON CONFLICT (account_id, scenario_id, run_mode) DO UPDATE SET
-            run_count = trainer_run_analytics_rollup.run_count + 1,
-            best_rank_score = GREATEST(trainer_run_analytics_rollup.best_rank_score, EXCLUDED.best_rank_score),
-            rank_score_sum = trainer_run_analytics_rollup.rank_score_sum + EXCLUDED.rank_score_sum,
-            total_sparks_3star = trainer_run_analytics_rollup.total_sparks_3star + EXCLUDED.total_sparks_3star,
-            luck_score_sum = trainer_run_analytics_rollup.luck_score_sum + EXCLUDED.luck_score_sum,
-            luck_score_count = trainer_run_analytics_rollup.luck_score_count + EXCLUDED.luck_score_count,
-            last_run_at = GREATEST(trainer_run_analytics_rollup.last_run_at, EXCLUDED.last_run_at),
-            updated_at = NOW()
-        "#,
-    )
-    .bind(account_id)
-    .bind(delta.scenario_id)
-    .bind(delta.run_mode)
-    .bind(rank_val)
-    .bind(sparks_3star)
-    .bind(luck_add)
-    .bind(luck_inc)
-    .bind(delta.completed_at)
-    .execute(&mut **tx)
-    .await?;
-
-    sqlx::query(
-        r#"
         INSERT INTO trainer_run_region_rollup (
             account_id, region, scenario_id, run_mode, run_count, best_rank_score,
             rank_score_sum, total_sparks_3star, luck_score_sum, luck_score_count,
