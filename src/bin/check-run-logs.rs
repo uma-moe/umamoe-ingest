@@ -14,6 +14,7 @@ use sqlx::postgres::PgPoolOptions;
 use umamoe_ingest::{
     ingest::run_check::{replay, stored},
     r2::R2Client,
+    workdir::WorkDir,
 };
 
 #[tokio::main]
@@ -38,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
         .connect(&database_url)
         .await?;
     let r2 = R2Client::fromEnv().context("the R2 variables are not set")?;
+    let work_dir = WorkDir::fromEnv();
 
     let mut verdicts: BTreeMap<(i32, &str), u32> = BTreeMap::new();
     let mut findings: BTreeMap<(i32, String), u32> = BTreeMap::new();
@@ -45,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     let mut shares: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
     let mut unread = 0;
     for run in stored::newestRuns(&db, count).await? {
-        let turns = match stored::readTurns(&r2, &run).await {
+        let turns = match stored::readTurns(&r2, Some(&work_dir), &run).await {
             Ok(turns) if !turns.is_empty() => turns,
             Ok(_) => {
                 unread += 1;

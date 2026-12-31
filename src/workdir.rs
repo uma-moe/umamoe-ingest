@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::types::workdir::WorkDirCircuit;
@@ -53,6 +54,85 @@ impl WorkDir {
             return false;
         }
         self.writeBytes("replays", key, bytes).await
+    }
+
+    pub async fn appendJsonlLines(
+        &self,
+        account_id: &str,
+        key: &str,
+        json_lines: &[Vec<u8>],
+    ) -> bool {
+        if json_lines.is_empty() {
+            return true;
+        }
+        if !isValidAccountSegment(account_id) {
+            return false;
+        }
+        let expected_prefix = format!("u/{account_id}/");
+        if !key.starts_with(&expected_prefix) {
+            return false;
+        }
+        let Some(root) = self.root.clone() else {
+            return false;
+        };
+        let Some(target) = resolveWorkDirPath(&root, "runs", key) else {
+            return false;
+        };
+        if self.isCircuitOpen() {
+            return false;
+        }
+
+        let lines = json_lines.to_vec();
+        let res = self
+            .runBlockingWithTimeout(move || appendJsonlWithSentinel(&root, &target, &lines))
+            .await;
+
+        match res {
+            Ok(()) => {
+                self.recordSuccess();
+                true
+            }
+            Err(err) => {
+                self.recordFailure(&err);
+                false
+            }
+        }
+    }
+
+    pub async fn renameToPacking(
+        &self,
+        jsonl_key: &str,
+        packing_key: &str,
+    ) -> std::result::Result<bool, WorkDirError> {
+        let Some(root) = self.root.clone() else {
+            return Err(WorkDirError::NotConfigured);
+        };
+        let Some(jsonl_path) = resolveWorkDirPath(&root, "runs", jsonl_key) else {
+            return Err(WorkDirError::InvalidPath);
+        };
+        let Some(packing_path) = resolveWorkDirPath(&root, "runs", packing_key) else {
+            return Err(WorkDirError::InvalidPath);
+        };
+        if self.isCircuitOpen() {
+            return Err(WorkDirError::Skipped);
+        }
+
+        let res = self
+            .runBlockingWithTimeout(move || {
+                renameToPackingWithSentinel(&root, &jsonl_path, &packing_path)
+            })
+            .await;
+
+        match res {
+            Ok(found) => {
+                self.recordSuccess();
+                Ok(found)
+            }
+            Err(err) => {
+                self.recordFailure(&err);
+                Err(err)
+            }
+        }
     }
 
     pub async fn writeBytes(&self, bucket: &str, key: &str, bytes: &[u8]) -> bool {
@@ -309,6 +389,92 @@ fn readWithSentinel(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(WorkDirError::Io(err)),
     }
+}
+
+fn appendJsonlWithSentinel(
+    root: &Path,
+    target: &Path,
+    json_lines: &[Vec<u8>],
+) -> std::result::Result<(), WorkDirError> {
+    ensureSentinel(root)?;
+    let parent = target.parent().ok_or(WorkDirError::InvalidPath)?;
+    fs::create_dir_all(parent)?;
+
+    let mut file = OpenOptions::new().create(true).append(true).open(target)?;
+    for line in json_lines {
+        let mut record = Vec::with_capacity(1 + line.len());
+        record.push(b'\n');
+        record.extend_from_slice(line);
+        file.write_all(&record)?;
+    }
+    file.sync_data()?;
+    Ok(())
+}
+
+fn renameToPackingWithSentinel(
+    root: &Path,
+    jsonl_path: &Path,
+    packing_path: &Path,
+) -> std::result::Result<bool, WorkDirError> {
+    ensureSentinel(root)?;
+    let jsonl_exists = match fs::metadata(jsonl_path) {
+        Ok(meta) => meta.is_file(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(WorkDirError::Io(err)),
+    };
+    let packing_exists = match fs::metadata(packing_path) {
+        Ok(meta) => meta.is_file(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(WorkDirError::Io(err)),
+    };
+
+    match (jsonl_exists, packing_exists) {
+        (false, false) => Ok(false),
+        (false, true) => Ok(true),
+        (true, false) => {
+            fs::rename(jsonl_path, packing_path)?;
+            Ok(true)
+        }
+        (true, true) => {
+            let extra = fs::read(jsonl_path)?;
+            if !extra.is_empty() {
+                let mut file = OpenOptions::new().append(true).open(packing_path)?;
+                if !extra.starts_with(b"\n") {
+                    file.write_all(b"\n")?;
+                }
+                file.write_all(&extra)?;
+                file.sync_data()?;
+            }
+            match fs::remove_file(jsonl_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(WorkDirError::Io(err)),
+            }
+            Ok(true)
+        }
+    }
+}
+
+pub fn parseJsonlBytes(bytes: &[u8]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let trimmed = raw_line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .and_then(|start| {
+                raw_line
+                    .iter()
+                    .rposition(|b| !b.is_ascii_whitespace())
+                    .map(|end| &raw_line[start..=end])
+            });
+        let Some(line) = trimmed else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_slice::<Value>(line) {
+            out.push(val);
+        }
+    }
+    out
 }
 
 fn deleteWithSentinel(root: &Path, target: &Path) -> std::result::Result<(), WorkDirError> {
@@ -570,6 +736,74 @@ mod tests {
         assert!(!old_tmp.exists());
         assert!(fresh_tmp.exists());
         assert!(live_replay.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn appendsJsonlLinesToleratesTruncatedTrailingLineAndMergesPackingRecovery() {
+        let root = tempWorkDirRoot("jsonl");
+        File::create(root.join(WORK_DIR_SENTINEL)).unwrap();
+        let work_dir = WorkDir::new(
+            Some(root.clone()),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        );
+
+        let prefix = "u/12345/runs/manual/2026-12/run-1";
+        let jsonl_key = format!("{prefix}.jsonl");
+        let packing_key = format!("{prefix}.packing.jsonl");
+
+        let line1 = br#"{"turn_doc":{"v":2,"turn":1}}"#.to_vec();
+        let line2 = br#"{"run_doc":{"v":2,"status":"in_progress"}}"#.to_vec();
+        assert!(
+            work_dir
+                .appendJsonlLines("12345", &jsonl_key, &[line1, line2])
+                .await
+        );
+
+        let target = resolveWorkDirPath(&root, "runs", &jsonl_key).unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(&target).unwrap();
+            f.write_all(b"\n{\"turn_doc\":{\"v\":2,\"turn\":2").unwrap();
+            f.sync_data().unwrap();
+        }
+
+        let raw = work_dir
+            .readBytes("runs", &jsonl_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed = parseJsonlBytes(&raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["turn_doc"]["turn"], 1);
+        assert_eq!(parsed[1]["run_doc"]["status"], "in_progress");
+
+        assert!(work_dir
+            .renameToPacking(&jsonl_key, &packing_key)
+            .await
+            .unwrap());
+        assert_eq!(work_dir.readBytes("runs", &jsonl_key).await.unwrap(), None);
+
+        let line3 = br#"{"turn_doc":{"v":2,"turn":3}}"#.to_vec();
+        assert!(
+            work_dir
+                .appendJsonlLines("12345", &jsonl_key, &[line3])
+                .await
+        );
+        assert!(work_dir
+            .renameToPacking(&jsonl_key, &packing_key)
+            .await
+            .unwrap());
+
+        let packed_raw = work_dir
+            .readBytes("runs", &packing_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let packed_parsed = parseJsonlBytes(&packed_raw);
+        assert_eq!(packed_parsed.len(), 3);
+        assert_eq!(packed_parsed[2]["turn_doc"]["turn"], 3);
 
         let _ = fs::remove_dir_all(&root);
     }

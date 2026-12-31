@@ -33,6 +33,7 @@ env:
   BETA_SHARED_SERVICE_ALIAS: umamoe-ingest-beta
   R2_RUNS_BUCKET: umamoe-runs
   R2_REPLAYS_BUCKET: umamoe-replays
+  R2_SHARES_BUCKET: umamoe-shares
 
 jobs:
   build:
@@ -193,6 +194,7 @@ jobs:
               printf 'R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
               printf 'R2_RUNS_BUCKET=%s\n' "$R2_RUNS_BUCKET"
               printf 'R2_REPLAYS_BUCKET=%s\n' "$R2_REPLAYS_BUCKET"
+              printf 'R2_SHARES_BUCKET=%s\n' "$R2_SHARES_BUCKET"
             } >> "$local_companion_env"
             if [ -n "${R2_CRASHES_BUCKET:-}" ]; then
               printf 'R2_CRASHES_BUCKET=%s\n' "$R2_CRASHES_BUCKET" >> "$local_companion_env"
@@ -393,6 +395,7 @@ jobs:
               printf 'R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
               printf 'R2_RUNS_BUCKET=%s\n' "$R2_RUNS_BUCKET"
               printf 'R2_REPLAYS_BUCKET=%s\n' "$R2_REPLAYS_BUCKET"
+              printf 'R2_SHARES_BUCKET=%s\n' "$R2_SHARES_BUCKET"
             } >> "$local_companion_env"
             if [ -n "${R2_CRASHES_BUCKET:-}" ]; then
               printf 'R2_CRASHES_BUCKET=%s\n' "$R2_CRASHES_BUCKET" >> "$local_companion_env"

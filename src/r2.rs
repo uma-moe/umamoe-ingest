@@ -1,8 +1,8 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use flate2::{write::GzEncoder, Compression};
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use hmac::{Hmac, Mac};
 use reqwest::{
     header::{HeaderMap, HeaderValue, CONTENT_ENCODING, CONTENT_TYPE, HOST},
@@ -11,7 +11,9 @@ use reqwest::{
 use sha2::{Digest, Sha256};
 
 pub use crate::types::r2::{R2Config, R2Error};
-use crate::types::r2::{DEFAULT_REPLAYS_BUCKET, DEFAULT_RUNS_BUCKET};
+use crate::types::r2::{
+    DEFAULT_REPLAYS_BUCKET, DEFAULT_RUNS_BUCKET, DEFAULT_SHARES_BUCKET, MAX_R2_UNPACKED_BYTES,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -41,6 +43,8 @@ impl R2Config {
             runs_bucket,
             replays_bucket: nonEmptyEnv("R2_REPLAYS_BUCKET")
                 .unwrap_or_else(|| DEFAULT_REPLAYS_BUCKET.to_string()),
+            shares_bucket: nonEmptyEnv("R2_SHARES_BUCKET")
+                .unwrap_or_else(|| DEFAULT_SHARES_BUCKET.to_string()),
             crashes_bucket,
         })
     }
@@ -76,6 +80,10 @@ impl R2Client {
 
     pub fn replaysBucket(&self) -> &str {
         &self.config.replays_bucket
+    }
+
+    pub fn sharesBucket(&self) -> &str {
+        &self.config.shares_bucket
     }
 
     pub fn crashesBucket(&self) -> &str {
@@ -230,6 +238,40 @@ pub fn gzipBytes(input: &[u8]) -> Result<Vec<u8>, R2Error> {
     Ok(encoder.finish()?)
 }
 
+pub fn zstdBytes(input: &[u8], level: i32) -> Result<Vec<u8>, R2Error> {
+    Ok(zstd::stream::encode_all(input, level)?)
+}
+
+pub fn decompressBytes(input: &[u8]) -> Result<Vec<u8>, R2Error> {
+    let limit = (MAX_R2_UNPACKED_BYTES as u64) + 1;
+    let out = if input.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let decoder = zstd::stream::Decoder::new(input)?;
+        let mut buf = Vec::new();
+        decoder.take(limit).read_to_end(&mut buf)?;
+        buf
+    } else if input.starts_with(&[0x1f, 0x8b]) {
+        let decoder = GzDecoder::new(input);
+        let mut buf = Vec::new();
+        decoder.take(limit).read_to_end(&mut buf)?;
+        buf
+    } else {
+        if input.len() > MAX_R2_UNPACKED_BYTES {
+            return Err(R2Error::Compression(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "uncompressed object exceeds size limit",
+            )));
+        }
+        return Ok(input.to_vec());
+    };
+    if out.len() > MAX_R2_UNPACKED_BYTES {
+        return Err(R2Error::Compression(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompressed object exceeds size limit",
+        )));
+    }
+    Ok(out)
+}
+
 fn nonEmptyEnv(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -302,6 +344,7 @@ mod tests {
                 secret_access_key: "secret123".into(),
                 runs_bucket: "umamoe-runs".into(),
                 replays_bucket: "umamoe-replays".into(),
+                shares_bucket: "umamoe-shares".into(),
                 crashes_bucket: "umamoe-runs".into(),
             },
         };
