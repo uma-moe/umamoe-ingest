@@ -9,7 +9,8 @@ use crate::ingest::{
     run_check::{self, RunResult},
     AppError, Result,
 };
-use crate::r2::{gzipBytes, R2Client};
+use crate::r2::{gzipBytes, zstdBytes as r2ZstdBytes, R2Client};
+use crate::types::run_log::{ARCHIVE_ZSTD_LEVEL, ZSTD_CONTENT_TYPE};
 use crate::types::workdir::{REPLAY_ZSTD_CONTENT_TYPE, SETUP_FORMAT_ZSTD, WORK_DIR_ZSTD_LEVEL};
 use crate::workdir::{zstdBytes, WorkDir};
 use crate::types::companion::{
@@ -1599,6 +1600,18 @@ pub fn runFolderPrefix(
     format!("u/{account_id}/runs/{mode_dir}/{month_bucket}/{run_id}")
 }
 
+pub fn runLogZstKey(prefix: &str) -> String {
+    format!("{}/log.json.zst", prefix.trim_end_matches('/'))
+}
+
+pub fn runJsonlKey(prefix: &str) -> String {
+    format!("{}.jsonl", prefix.trim_end_matches('/'))
+}
+
+pub fn runPackingJsonlKey(prefix: &str) -> String {
+    format!("{}.packing.jsonl", prefix.trim_end_matches('/'))
+}
+
 pub fn runMetaKey(prefix: &str) -> String {
     format!("{}/run.json.gz", prefix.trim_end_matches('/'))
 }
@@ -1702,6 +1715,27 @@ pub fn extractTurnItemsFromTurnLog(turn_log: &serde_json::Value) -> Vec<Training
         captured_at: None,
         payload: turn_log.clone(),
     }]
+}
+
+async fn uploadZstdJson(
+    client: &R2Client,
+    key: &str,
+    value: &serde_json::Value,
+    level: i32,
+) -> Result<i64> {
+    let json_bytes = serde_json::to_vec(value)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize R2 JSON: {e}")))?;
+    let packed = r2ZstdBytes(&json_bytes, level)
+        .map_err(|e| AppError::Internal(format!("Failed to zstd-compress R2 JSON: {e}")))?;
+    let size = packed.len() as i64;
+    client
+        .putObject(client.runsBucket(), key, packed, ZSTD_CONTENT_TYPE, None)
+        .await
+        .map_err(|e| {
+            tracing::error!("R2 putObject failed for {key}: {e:?}");
+            AppError::ServiceUnavailable(format!("R2 upload failed: {e}"))
+        })?;
+    Ok(size)
 }
 
 async fn uploadGzipJson(client: &R2Client, key: &str, value: &serde_json::Value) -> Result<i64> {
@@ -1921,6 +1955,7 @@ async fn incrementRunRollup(
 pub async fn ingestTrainingRunTurns(
     db: &PgPool,
     r2: Option<&R2Client>,
+    work_dir: Option<&WorkDir>,
     user_id: Uuid,
     requested_account: Option<&str>,
     req: TrainingRunTurnsIngestRequest,
@@ -1967,14 +2002,34 @@ pub async fn ingestTrainingRunTurns(
         }
     }
 
+    let has_run_doc_fields = req
+        .final_stats
+        .as_ref()
+        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        || req
+            .deck
+            .as_ref()
+            .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        || req
+            .summary_metrics
+            .as_ref()
+            .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+    let final_stats = req.final_stats.unwrap_or_else(|| serde_json::json!({}));
+    let deck = req.deck.unwrap_or_else(|| serde_json::json!([]));
+    let summary_metrics = req.summary_metrics.unwrap_or_else(|| serde_json::json!({}));
+
+    validateJsonbSize("final_stats", &final_stats, MAX_RUN_FINAL_STATS_BYTES)?;
+    validateJsonbSize("deck", &deck, MAX_RUN_DECK_BYTES)?;
+    validateJsonbSize(
+        "summary_metrics",
+        &summary_metrics,
+        MAX_RUN_SUMMARY_METRICS_BYTES,
+    )?;
+
     let account_id = resolveAccountId(db, user_id, requested_account).await?;
     if !isSyncEnabled(db, &account_id, SyncCategory::TrainingRuns).await? {
         return Ok(skippedResponse("training_runs"));
     }
-
-    let client = r2.ok_or_else(|| {
-        AppError::ServiceUnavailable("R2 storage is not configured for manual run turns".into())
-    })?;
 
     let existing = fetchExistingRunState(db, &account_id, req.run_id).await?;
     if let Some(ref ex) = existing {
@@ -2027,9 +2082,9 @@ pub async fn ingestTrainingRunTurns(
     let mut uploaded_turns = BTreeSet::new();
     let mut batch_bytes = 0i64;
 
+    let mut turn_docs = Vec::with_capacity(turns.len());
     for entry in &turns {
         uploaded_turns.insert(entry.turn);
-        let key = runTurnKey(&turns_prefix, entry.turn);
         let turn_doc = serde_json::json!({
             "v": 2,
             "run_id": req.run_id,
@@ -2042,31 +2097,67 @@ pub async fn ingestTrainingRunTurns(
             "captured_at": entry.captured_at.unwrap_or(now),
             "payload": entry.payload,
         });
-        match uploadGzipJson(client, &key, &turn_doc).await {
-            Ok(size) => {
-                batch_bytes += size;
-                uploaded_keys.push(key);
-            }
-            Err(err) => {
-                for k in uploaded_keys {
-                    let _ = client.deleteObject(client.runsBucket(), &k).await;
-                }
-                return Err(err);
-            }
+        turn_docs.push((entry.turn, turn_doc));
+    }
+
+    let mut wrote_workdir = false;
+    if let Some(wd) = work_dir.filter(|w| w.isConfigured()) {
+        let mut jsonl_lines = Vec::with_capacity(turn_docs.len() + usize::from(has_run_doc_fields));
+        for (_, turn_doc) in &turn_docs {
+            let line = serde_json::to_vec(&serde_json::json!({ "turn_doc": turn_doc }))
+                .map_err(|e| AppError::Internal(format!("Failed to serialize turn line: {e}")))?;
+            jsonl_lines.push(line);
+        }
+        if has_run_doc_fields {
+            let run_doc = serde_json::json!({
+                "v": 2,
+                "run_id": req.run_id,
+                "account_id": account_id,
+                "region": region,
+                "scenario_id": req.scenario_id,
+                "card_id": req.card_id,
+                "run_mode": "manual",
+                "status": "in_progress",
+                "final_stats": final_stats,
+                "deck": deck,
+                "summary_metrics": summary_metrics,
+                "started_at": started_at,
+            });
+            let line = serde_json::to_vec(&serde_json::json!({ "run_doc": run_doc }))
+                .map_err(|e| AppError::Internal(format!("Failed to serialize run line: {e}")))?;
+            jsonl_lines.push(line);
+        }
+        if wd
+            .appendJsonlLines(&account_id, &runJsonlKey(&prefix), &jsonl_lines)
+            .await
+        {
+            wrote_workdir = true;
+            batch_bytes = jsonl_lines.iter().map(|l| (l.len() + 1) as i64).sum();
         }
     }
 
-    let final_stats = req.final_stats.unwrap_or_else(|| serde_json::json!({}));
-    let deck = req.deck.unwrap_or_else(|| serde_json::json!([]));
-    let summary_metrics = req.summary_metrics.unwrap_or_else(|| serde_json::json!({}));
-
-    validateJsonbSize("final_stats", &final_stats, MAX_RUN_FINAL_STATS_BYTES)?;
-    validateJsonbSize("deck", &deck, MAX_RUN_DECK_BYTES)?;
-    validateJsonbSize(
-        "summary_metrics",
-        &summary_metrics,
-        MAX_RUN_SUMMARY_METRICS_BYTES,
-    )?;
+    if !wrote_workdir {
+        let client = r2.ok_or_else(|| {
+            AppError::ServiceUnavailable(
+                "R2 storage is not configured for manual run turns".into(),
+            )
+        })?;
+        for (turn, turn_doc) in &turn_docs {
+            let key = runTurnKey(&turns_prefix, *turn);
+            match uploadGzipJson(client, &key, turn_doc).await {
+                Ok(size) => {
+                    batch_bytes += size;
+                    uploaded_keys.push(key);
+                }
+                Err(err) => {
+                    for k in uploaded_keys {
+                        let _ = client.deleteObject(client.runsBucket(), &k).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
 
     let deck_card_ids = extractDeckCardIds(&deck);
     let stats = extractFinalStats(&final_stats);
@@ -2195,9 +2286,8 @@ pub async fn ingestTrainingRunTurns(
                 END,
                 -- One unsigned upload is enough to lose the mark, and nothing brings it back.
                 signed = training_runs.signed AND EXCLUDED.signed,
-                -- A turn that arrives after the end goes into the merged log as well.
                 compaction_due = CASE
-                    WHEN training_runs.status = 'completed' THEN NOW()
+                    WHEN training_runs.status IN ('completed', 'abandoned') THEN NOW()
                     ELSE training_runs.compaction_due
                 END,
                 updated_at = NOW()
@@ -2245,8 +2335,10 @@ pub async fn ingestTrainingRunTurns(
         Ok(res) => res,
         Err(err) => {
             if is_new_row {
-                for k in uploaded_keys {
-                    let _ = client.deleteObject(client.runsBucket(), &k).await;
+                if let Some(client) = r2 {
+                    for k in uploaded_keys {
+                        let _ = client.deleteObject(client.runsBucket(), &k).await;
+                    }
                 }
             }
             return Err(err);
@@ -2276,6 +2368,7 @@ pub async fn ingestTrainingRunTurns(
 pub async fn ingestTrainingRun(
     db: &PgPool,
     r2: Option<&R2Client>,
+    work_dir: Option<&WorkDir>,
     user_id: Uuid,
     requested_account: Option<&str>,
     mut req: TrainingRunIngestRequest,
@@ -2356,12 +2449,6 @@ pub async fn ingestTrainingRun(
         uploaded_turns,
     ) = match req.run_mode {
         RunMode::Manual => {
-            let client = r2.ok_or_else(|| {
-                AppError::ServiceUnavailable(
-                    "R2 storage is not configured for manual run logs".into(),
-                )
-            })?;
-
             let prefix = existing
                 .as_ref()
                 .and_then(|e| e.r2_prefix.clone())
@@ -2382,6 +2469,7 @@ pub async fn ingestTrainingRun(
             let mut uploaded_turn_keys = Vec::new();
             let mut extracted_turns = BTreeSet::new();
             let mut uploaded_turns = Vec::new();
+            let mut turn_docs = Vec::new();
 
             if let Some(turn_log) = req.turn_log.as_ref().filter(|v| !v.is_null()) {
                 let mut turns = extractTurnItemsFromTurnLog(turn_log);
@@ -2392,8 +2480,6 @@ pub async fn ingestTrainingRun(
                 }
                 for entry in &turns {
                     extracted_turns.insert(entry.turn);
-                    let key = runTurnKey(&turns_prefix, entry.turn);
-                    let is_preexisting = prev_saved_turns.contains(&(entry.turn as i16));
                     let turn_doc = serde_json::json!({
                         "v": 2,
                         "run_id": run_id,
@@ -2406,20 +2492,7 @@ pub async fn ingestTrainingRun(
                         "captured_at": entry.captured_at.unwrap_or(completed_at),
                         "payload": entry.payload,
                     });
-                    match uploadGzipJson(client, &key, &turn_doc).await {
-                        Ok(size) => {
-                            total_size += size;
-                            if !is_preexisting {
-                                uploaded_turn_keys.push(key);
-                            }
-                        }
-                        Err(err) => {
-                            for k in uploaded_turn_keys {
-                                let _ = client.deleteObject(client.runsBucket(), &k).await;
-                            }
-                            return Err(err);
-                        }
-                    }
+                    turn_docs.push((entry.turn, turn_doc));
                 }
                 uploaded_turns = turns;
             }
@@ -2462,22 +2535,78 @@ pub async fn ingestTrainingRun(
                 "started_at": req.started_at,
                 "completed_at": completed_at,
             });
-            let meta_size = match uploadGzipJson(client, &meta_key, &meta_doc).await {
-                Ok(size) => size,
-                Err(err) => {
-                    if existing.is_none() {
-                        for k in uploaded_turn_keys {
-                            let _ = client.deleteObject(client.runsBucket(), &k).await;
+
+            let mut wrote_workdir = false;
+            if let Some(wd) = work_dir.filter(|w| w.isConfigured()) {
+                let mut jsonl_lines = Vec::with_capacity(turn_docs.len() + 1);
+                for (_, turn_doc) in &turn_docs {
+                    let line = serde_json::to_vec(&serde_json::json!({ "turn_doc": turn_doc }))
+                        .map_err(|e| {
+                            AppError::Internal(format!("Failed to serialize turn line: {e}"))
+                        })?;
+                    jsonl_lines.push(line);
+                }
+                let run_line = serde_json::to_vec(&serde_json::json!({ "run_doc": meta_doc }))
+                    .map_err(|e| {
+                        AppError::Internal(format!("Failed to serialize run line: {e}"))
+                    })?;
+                jsonl_lines.push(run_line);
+
+                if wd
+                    .appendJsonlLines(&account_id, &runJsonlKey(&prefix), &jsonl_lines)
+                    .await
+                {
+                    wrote_workdir = true;
+                    total_size += jsonl_lines.iter().map(|l| (l.len() + 1) as i64).sum::<i64>();
+                }
+            }
+
+            let stored_key = if wrote_workdir {
+                existing.as_ref().and_then(|e| e.r2_key.clone())
+            } else {
+                let client = r2.ok_or_else(|| {
+                    AppError::ServiceUnavailable(
+                        "R2 storage is not configured for manual run logs".into(),
+                    )
+                })?;
+
+                for (turn, turn_doc) in &turn_docs {
+                    let key = runTurnKey(&turns_prefix, *turn);
+                    let is_preexisting = prev_saved_turns.contains(&(*turn as i16));
+                    match uploadGzipJson(client, &key, turn_doc).await {
+                        Ok(size) => {
+                            total_size += size;
+                            if !is_preexisting {
+                                uploaded_turn_keys.push(key);
+                            }
+                        }
+                        Err(err) => {
+                            for k in uploaded_turn_keys {
+                                let _ = client.deleteObject(client.runsBucket(), &k).await;
+                            }
+                            return Err(err);
                         }
                     }
-                    return Err(err);
                 }
+
+                let meta_size = match uploadGzipJson(client, &meta_key, &meta_doc).await {
+                    Ok(size) => size,
+                    Err(err) => {
+                        if existing.is_none() {
+                            for k in uploaded_turn_keys {
+                                let _ = client.deleteObject(client.runsBucket(), &k).await;
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+                total_size += meta_size;
+                Some(meta_key)
             };
-            total_size += meta_size;
 
             (
                 true,
-                Some(meta_key),
+                stored_key,
                 Some(prefix),
                 Some(turns_prefix),
                 Some(total_size),
@@ -2493,7 +2622,7 @@ pub async fn ingestTrainingRun(
                 .unwrap_or_else(|| {
                     runFolderPrefix(&account_id, RunMode::Independent, &month_bucket, run_id)
                 });
-            let meta_key = runMetaKey(&prefix);
+            let log_zst_key = runLogZstKey(&prefix);
             let mut uploaded_size = existing.as_ref().and_then(|e| e.r2_size_bytes);
             let mut stored_key = existing.as_ref().and_then(|e| e.r2_key.clone());
 
@@ -2518,9 +2647,21 @@ pub async fn ingestTrainingRun(
                     "started_at": req.started_at,
                     "completed_at": completed_at,
                 });
-                let meta_size = uploadGzipJson(client, &meta_key, &meta_doc).await?;
-                uploaded_size = Some(meta_size);
-                stored_key = Some(meta_key);
+                let log_doc = serde_json::json!({
+                    "v": 3,
+                    "run_id": run_id,
+                    "account_id": account_id,
+                    "region": region,
+                    "scenario_id": req.scenario_id,
+                    "run_mode": "independent",
+                    "turn_count": 0,
+                    "turns": [],
+                    "run": meta_doc,
+                });
+                let log_size =
+                    uploadZstdJson(client, &log_zst_key, &log_doc, ARCHIVE_ZSTD_LEVEL).await?;
+                uploaded_size = Some(log_size);
+                stored_key = Some(log_zst_key);
             }
 
             (
@@ -2541,9 +2682,9 @@ pub async fn ingestTrainingRun(
     let stats = extractFinalStats(&req.final_stats);
     let (blue_stars, pink_stars) = extractSparkStars(&req.sparks);
     let compaction_due = (req.run_mode == RunMode::Manual
-        && status == "completed"
+        && matches!(status.as_str(), "completed" | "abandoned")
         && has_turn_log)
-        .then_some(now);
+        .then_some(now + chrono::Duration::minutes(10));
 
     enum TrainingRunDbOutcome {
         Written { is_new_row: bool },

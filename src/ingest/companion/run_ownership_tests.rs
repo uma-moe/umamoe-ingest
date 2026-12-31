@@ -35,11 +35,13 @@ async fn openDb() -> anyhow::Result<PgPool> {
              scenario_id int, region varchar, run_mode varchar, status varchar,
              has_turn_log boolean, turn_count int, last_turn int, saved_turns smallint[] NOT NULL DEFAULT '{}',
              r2_key text, r2_prefix text, r2_turns_prefix text, r2_size_bytes bigint,
-             rank_score bigint, luck_score double precision, final_stats jsonb, deck jsonb,
+             rank_score bigint, luck_score double precision,
+             final_stats jsonb NOT NULL DEFAULT '{}'::jsonb, deck jsonb NOT NULL DEFAULT '[]'::jsonb,
              deck_card_ids int[], deck_limit_breaks smallint[],
              speed int, stamina int, power int, guts int, wit int, total_stats int,
              blue_stars smallint, pink_stars smallint, talent_level smallint, final_skill_ids int[],
-             parents jsonb, sparks jsonb, summary_metrics jsonb, compaction_due timestamptz,
+             parents jsonb NOT NULL DEFAULT '[]'::jsonb, sparks jsonb NOT NULL DEFAULT '{}'::jsonb,
+             summary_metrics jsonb NOT NULL DEFAULT '{}'::jsonb, compaction_due timestamptz,
              r2_log_key text,
              visibility varchar, share_scope varchar, redact_trainer boolean,
              rollup_counted boolean, started_at timestamptz, completed_at timestamptz,
@@ -138,9 +140,24 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
         .fetch_one(&db)
     };
 
-    ingestTrainingRun(&db, None, owner, None, request(run_id, "in_progress", 1000)).await?;
-    let rejected =
-        ingestTrainingRun(&db, None, stranger, None, request(run_id, "abandoned", 666)).await;
+    ingestTrainingRun(
+        &db,
+        None,
+        None,
+        owner,
+        None,
+        request(run_id, "in_progress", 1000),
+    )
+    .await?;
+    let rejected = ingestTrainingRun(
+        &db,
+        None,
+        None,
+        stranger,
+        None,
+        request(run_id, "abandoned", 666),
+    )
+    .await;
 
     assert!(rejected
         .unwrap_err()
@@ -157,7 +174,15 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
         .await?
         .is_none());
 
-    ingestTrainingRun(&db, None, owner, None, request(run_id, "abandoned", 2000)).await?;
+    ingestTrainingRun(
+        &db,
+        None,
+        None,
+        owner,
+        None,
+        request(run_id, "abandoned", 2000),
+    )
+    .await?;
     assert_eq!(
         state().await?,
         json!([["owner", "abandoned", {"fans": 2000}]])
@@ -166,7 +191,15 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
     sqlx::query("UPDATE training_runs SET status = 'completed'")
         .execute(&db)
         .await?;
-    ingestTrainingRun(&db, None, owner, None, request(run_id, "abandoned", 3000)).await?;
+    ingestTrainingRun(
+        &db,
+        None,
+        None,
+        owner,
+        None,
+        request(run_id, "abandoned", 3000),
+    )
+    .await?;
     assert_eq!(
         state().await?,
         json!([["owner", "completed", {"fans": 2000}]])
@@ -189,6 +222,7 @@ async fn openStorage() -> anyhow::Result<R2Client> {
         secret_access_key: "secret".into(),
         runs_bucket: "runs".into(),
         replays_bucket: "replays".into(),
+        shares_bucket: "shares".into(),
         crashes_bucket: "crashes".into(),
     }))
 }
@@ -225,14 +259,14 @@ async fn onlyRecordsWithoutAnyUnsignedUploadAreSigned() -> anyhow::Result<()> {
         for (turn, &is_signed) in uploads.iter().enumerate() {
             let mut run = request(run_id, "in_progress", 1000);
             run.is_signed = is_signed;
-            ingestTrainingRun(&db, None, user, None, run).await?;
+            ingestTrainingRun(&db, None, None, user, None, run).await?;
 
             let mut turns: crate::types::companion::TrainingRunTurnsIngestRequest =
                 serde_json::from_value(json!({
                     "run_id": turns_id, "scenario_id": 5, "turn": turn + 1, "payload": {"events": []}
                 }))?;
             turns.is_signed = is_signed;
-            ingestTrainingRunTurns(&db, Some(&storage), user, None, turns).await?;
+            ingestTrainingRunTurns(&db, Some(&storage), None, user, None, turns).await?;
         }
         for id in [run_id, turns_id] {
             let signed = isSigned("training_runs", "run_id", id).await?;
@@ -294,7 +328,7 @@ async fn completedRunWritesOnlyRegionRollup() -> anyhow::Result<()> {
     let run_id = Uuid::new_v4();
     let mut run = request(run_id, "completed", 1500);
     run.rank_score = Some(21000);
-    ingestTrainingRun(&db, None, owner, None, run).await?;
+    ingestTrainingRun(&db, None, None, owner, None, run).await?;
 
     let rollup: Value = sqlx::query_scalar(
         "SELECT jsonb_build_array(account_id, region, scenario_id, run_mode, run_count, best_rank_score)
@@ -348,6 +382,7 @@ async fn openRealStorage() -> anyhow::Result<(std::sync::Arc<R2Client>, std::syn
         secret_access_key: "secret".into(),
         runs_bucket: "runs".into(),
         replays_bucket: "replays".into(),
+        shares_bucket: "shares".into(),
         crashes_bucket: "crashes".into(),
     });
     Ok((std::sync::Arc::new(client), files))
@@ -358,16 +393,35 @@ type Files = std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>;
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
-    use crate::ingest::run_log::mergeRound;
-    use std::io::Read;
+    use crate::ingest::run_log::{claimDueBatch, packOne};
+    use crate::r2::decompressBytes;
+    use crate::workdir::WorkDir;
+    use std::time::Duration;
 
     let (db, (storage, files)) = (openDb().await?, openRealStorage().await?);
+    sqlx::raw_sql(
+        "ALTER TABLE training_runs
+             ADD COLUMN IF NOT EXISTS r2_log_key text,
+             ADD COLUMN IF NOT EXISTS r2_archived_key text,
+             ADD COLUMN IF NOT EXISTS share_id varchar,
+             ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT NOW();
+         CREATE TEMP TABLE career_checks (
+             run_id uuid PRIMARY KEY,
+             saved_turns smallint[] NOT NULL DEFAULT '{}',
+             pack_due timestamptz,
+             packing_until timestamptz,
+             rollup_counted boolean NOT NULL DEFAULT FALSE
+         );",
+    )
+    .execute(&db)
+    .await?;
     let user = Uuid::new_v4();
     sqlx::query("INSERT INTO linked_accounts VALUES ('owner', $1, 'verified')")
         .bind(user)
         .execute(&db)
         .await?;
 
+    let work_dir = WorkDir::new(None, Duration::from_secs(2), Duration::from_secs(30));
     let run_id = Uuid::new_v4();
     let upload = |turn: i32| {
         let (db, storage) = (db.clone(), storage.clone());
@@ -375,20 +429,50 @@ async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
             let turns = serde_json::from_value(json!({
                 "run_id": run_id, "scenario_id": 5, "turn": turn, "payload": {"events": [turn]}
             }))?;
-            ingestTrainingRunTurns(&db, Some(&storage), user, None, turns).await?;
+            ingestTrainingRunTurns(&db, Some(&storage), None, user, None, turns).await?;
             anyhow::Ok(())
+        }
+    };
+    let syncDueNow = || {
+        let db = db.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO career_checks (run_id, pack_due)
+                 SELECT run_id, CASE WHEN compaction_due IS NOT NULL THEN NOW() END
+                 FROM training_runs WHERE run_id = $1
+                 ON CONFLICT (run_id) DO UPDATE SET pack_due = EXCLUDED.pack_due",
+            )
+            .bind(run_id)
+            .execute(&db)
+            .await?;
+            sqlx::query(
+                "UPDATE training_runs SET compaction_due = (SELECT pack_due FROM career_checks WHERE run_id = $1)
+                 WHERE run_id = $1 AND compaction_due IS NOT NULL",
+            )
+            .bind(run_id)
+            .execute(&db)
+            .await?;
+            anyhow::Ok(())
+        }
+    };
+    let runPack = || {
+        let (db, storage, work_dir) = (db.clone(), storage.clone(), work_dir.clone());
+        async move {
+            let claimed = claimDueBatch(&db, 10).await?;
+            let count = claimed.len();
+            for log in claimed {
+                packOne(&db, &storage, &work_dir, &log, Duration::ZERO).await?;
+            }
+            anyhow::Ok(count)
         }
     };
     let merged = || {
         let files = files.lock().unwrap();
         let (_, packed) = files
             .iter()
-            .find(|(key, _)| key.ends_with("/log.json.gz"))?;
-        let mut text = String::new();
-        flate2::read::GzDecoder::new(packed.as_slice())
-            .read_to_string(&mut text)
-            .ok()?;
-        let log: Value = serde_json::from_str(&text).ok()?;
+            .find(|(key, _)| key.ends_with("/log.json.zst"))?;
+        let raw = decompressBytes(packed).ok()?;
+        let log: Value = serde_json::from_slice(&raw).ok()?;
         let turns = log["turns"].as_array()?;
         let turns: Vec<i64> = turns
             .iter()
@@ -407,31 +491,30 @@ async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
     for turn in [2, 1, 10] {
         upload(turn).await?;
     }
-    assert_eq!(
-        mergeRound(&db, &storage).await?,
-        0,
-        "it is still being played"
-    );
+    syncDueNow().await?;
+    assert_eq!(runPack().await?, 0, "it is still being played");
 
     sqlx::query("UPDATE training_runs SET rollup_counted = TRUE")
         .execute(&db)
         .await?;
     let mut run = request(run_id, "completed", 1000);
     run.run_mode = serde_json::from_value(json!("manual"))?;
-    ingestTrainingRun(&db, Some(&storage), user, None, run).await?;
+    ingestTrainingRun(&db, Some(&storage), None, user, None, run).await?;
+    syncDueNow().await?;
     assert_eq!(due().await?, (true, false));
-    assert_eq!(mergeRound(&db, &storage).await?, 1);
+    assert_eq!(runPack().await?, 1);
     assert_eq!(merged(), Some(vec![1, 2, 10]));
     assert_eq!(due().await?, (false, true));
-    assert_eq!(mergeRound(&db, &storage).await?, 0);
+    assert_eq!(runPack().await?, 0);
 
     upload(5).await?;
+    syncDueNow().await?;
     assert_eq!(
         due().await?,
         (true, true),
         "the old file serves until the new one is there"
     );
-    mergeRound(&db, &storage).await?;
+    assert_eq!(runPack().await?, 1);
     assert_eq!(merged(), Some(vec![1, 2, 5, 10]));
     assert_eq!(due().await?, (false, true));
     Ok(())
@@ -512,7 +595,7 @@ async fn localArchiveUpgradesInProgressAndAbandonedRuns() -> anyhow::Result<()> 
                 "payload": turn_payload(1, 150, false)["payload"]
             }))?;
         initial.is_signed = true;
-        ingestTrainingRunTurns(&db, Some(&storage), user, None, initial).await?;
+        ingestTrainingRunTurns(&db, Some(&storage), None, user, None, initial).await?;
         if initial_status == "abandoned" {
             sqlx::query("UPDATE training_runs SET status = 'abandoned' WHERE run_id = $1")
                 .bind(run_id)
@@ -539,7 +622,7 @@ async fn localArchiveUpgradesInProgressAndAbandonedRuns() -> anyhow::Result<()> 
             }
         }))?;
         archive.is_signed = true;
-        ingestTrainingRun(&db, Some(&storage), user, None, archive).await?;
+        ingestTrainingRun(&db, Some(&storage), None, user, None, archive).await?;
 
         let row: Value = sqlx::query_scalar(
             "SELECT jsonb_build_object(
@@ -635,6 +718,7 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
         secret_access_key: "secret".into(),
         runs_bucket: "runs".into(),
         replays_bucket: "replays".into(),
+        shares_bucket: "shares".into(),
         crashes_bucket: "crashes".into(),
     });
 
@@ -746,6 +830,365 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
         assert_eq!(puts[1].1.as_deref(), Some("application/zstd"));
         assert_eq!(puts[1].2.as_deref(), None);
     }
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn careerWorkDirPackingAndIndependentLogZst() -> anyhow::Result<()> {
+    use crate::ingest::run_log::{claimDueBatch, packOne};
+    use crate::r2::decompressBytes;
+    use crate::types::workdir::WORK_DIR_SENTINEL;
+    use crate::workdir::WorkDir;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{Method, StatusCode, Uri};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let db = openDb().await?;
+    sqlx::raw_sql(
+        "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS r2_log_key text, ADD COLUMN IF NOT EXISTS r2_archived_key text,
+             ADD COLUMN IF NOT EXISTS share_id varchar, ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT NOW();
+         CREATE TEMP TABLE trainer_run_analytics_rollup (
+             account_id varchar, scenario_id int, run_mode varchar,
+             run_count bigint, best_rank_score bigint, rank_score_sum bigint,
+             total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
+             last_run_at timestamptz, updated_at timestamptz,
+             PRIMARY KEY (account_id, scenario_id, run_mode)
+         );
+         CREATE TEMP TABLE trainer_run_region_rollup (
+             account_id varchar, region varchar, scenario_id int, run_mode varchar,
+             run_count bigint, best_rank_score bigint, rank_score_sum bigint,
+             total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
+             blue_3star_count bigint, blue_recorded_count bigint,
+             pink_3star_count bigint, pink_recorded_count bigint,
+             last_run_at timestamptz, updated_at timestamptz,
+             PRIMARY KEY (account_id, region, scenario_id, run_mode)
+         );
+         CREATE TEMP TABLE career_checks (
+             run_id uuid PRIMARY KEY,
+             saved_turns smallint[] NOT NULL DEFAULT '{}',
+             pack_due timestamptz,
+             packing_until timestamptz,
+             rollup_counted boolean NOT NULL DEFAULT FALSE
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    type Store = Arc<Mutex<HashMap<String, (Option<String>, Option<String>, Vec<u8>)>>>;
+    let store: Store = Arc::new(Mutex::new(HashMap::new()));
+    let store_clone = Arc::clone(&store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let app = axum::Router::new()
+        .fallback(
+            move |State(store): State<Store>,
+                  method: Method,
+                  uri: Uri,
+                  headers: axum::http::HeaderMap,
+                  body: Bytes| async move {
+                let path = uri.path().trim_start_matches('/').to_string();
+                match method {
+                    Method::PUT => {
+                        let ct = headers
+                            .get(axum::http::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let ce = headers
+                            .get(axum::http::header::CONTENT_ENCODING)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        store.lock().unwrap().insert(path, (ct, ce, body.to_vec()));
+                        (StatusCode::OK, Vec::new())
+                    }
+                    Method::GET => match store.lock().unwrap().get(&path).cloned() {
+                        Some((_, _, bytes)) => (StatusCode::OK, bytes),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    },
+                    Method::DELETE => {
+                        store.lock().unwrap().remove(&path);
+                        (StatusCode::OK, Vec::new())
+                    }
+                    _ => (StatusCode::METHOD_NOT_ALLOWED, Vec::new()),
+                }
+            },
+        )
+        .with_state(store_clone);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let r2 = Arc::new(R2Client::forTests(R2Config {
+        endpoint: format!("http://{host}"),
+        host,
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        runs_bucket: "runs".into(),
+        replays_bucket: "replays".into(),
+        shares_bucket: "shares".into(),
+        crashes_bucket: "crashes".into(),
+    }));
+
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('123456789', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let root = std::env::temp_dir().join(format!("umamoe-career-pack-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    std::fs::File::create(root.join(WORK_DIR_SENTINEL))?;
+    let work_dir = WorkDir::new(
+        Some(root.clone()),
+        Duration::from_secs(2),
+        Duration::from_secs(30),
+    );
+
+    let ind_id = Uuid::new_v4();
+    let ind_resp = ingestTrainingRun(
+        &db,
+        Some(&r2),
+        Some(&work_dir),
+        user,
+        Some("123456789"),
+        request(ind_id, "completed", 5000),
+    )
+    .await?;
+    let ind_key = ind_resp.r2_key.as_deref().unwrap();
+    assert!(ind_key.ends_with("/log.json.zst"));
+    {
+        let map = store.lock().unwrap();
+        let (ct, ce, bytes) = map.get(&format!("runs/{ind_key}")).unwrap();
+        assert_eq!(ct.as_deref(), Some("application/zstd"));
+        assert_eq!(ce.as_deref(), None);
+        let parsed: Value = serde_json::from_slice(&decompressBytes(bytes)?)?;
+        assert_eq!(parsed["v"], 3);
+        assert_eq!(parsed["run_mode"], "independent");
+        assert_eq!(parsed["turns"], json!([]));
+        assert_eq!(parsed["run"]["summary_metrics"]["fans"], 5000);
+    }
+
+    let manual_id = Uuid::new_v4();
+    let t1: crate::types::companion::TrainingRunTurnsIngestRequest =
+        serde_json::from_value(json!({
+            "run_id": manual_id,
+            "scenario_id": 5,
+            "turn": 1,
+            "payload": { "events": [] },
+            "summary_metrics": { "career_static": { "ok": true } }
+        }))?;
+    let t1_resp =
+        ingestTrainingRunTurns(&db, Some(&r2), Some(&work_dir), user, Some("123456789"), t1)
+            .await?;
+    let prefix = t1_resp.r2_prefix.as_deref().unwrap();
+    assert!(work_dir
+        .readBytes("runs", &format!("{prefix}.jsonl"))
+        .await?
+        .is_some());
+
+    let manual_finish: TrainingRunIngestRequest = serde_json::from_value(json!({
+        "run_id": manual_id,
+        "scenario_id": 5,
+        "run_mode": "manual",
+        "status": "completed",
+        "summary_metrics": { "fans": 7000 }
+    }))?;
+    ingestTrainingRun(
+        &db,
+        Some(&r2),
+        Some(&work_dir),
+        user,
+        Some("123456789"),
+        manual_finish,
+    )
+    .await?;
+
+    sqlx::query("INSERT INTO career_checks (run_id, pack_due) VALUES ($1, NOW())")
+        .bind(manual_id)
+        .execute(&db)
+        .await?;
+    let claimed = claimDueBatch(&db, 10).await?;
+    assert_eq!(claimed.len(), 1);
+    packOne(&db, &r2, &work_dir, &claimed[0], Duration::ZERO).await?;
+
+    let packed_key: String =
+        sqlx::query_scalar("SELECT r2_log_key FROM training_runs WHERE run_id = $1")
+            .bind(manual_id)
+            .fetch_one(&db)
+            .await?;
+    assert!(packed_key.ends_with("/log.json.zst"));
+    assert!(work_dir
+        .readBytes("runs", &format!("{prefix}.packing.jsonl"))
+        .await?
+        .is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn packOneClearsMicrosecondCompactionDueAndMarkPackRetryAdvances() -> anyhow::Result<()> {
+    use crate::ingest::run_log::{claimDueBatch, markPackRetry, packOne};
+    use crate::types::workdir::WORK_DIR_SENTINEL;
+    use crate::workdir::WorkDir;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{Method, StatusCode, Uri};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let db = openDb().await?;
+    sqlx::raw_sql(
+        "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS r2_log_key text, ADD COLUMN IF NOT EXISTS r2_archived_key text,
+             ADD COLUMN IF NOT EXISTS share_id varchar, ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT NOW(),
+             ADD COLUMN IF NOT EXISTS log_prints integer[];
+         CREATE TEMP TABLE career_checks (
+             run_id uuid PRIMARY KEY,
+             saved_turns smallint[] NOT NULL DEFAULT '{}',
+             pack_due timestamptz(0),
+             packing_until timestamptz(0),
+             rollup_counted boolean NOT NULL DEFAULT FALSE
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    let store: Store = Arc::new(Mutex::new(HashMap::new()));
+    let store_clone = Arc::clone(&store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let app = axum::Router::new()
+        .fallback(
+            move |State(store): State<Store>, method: Method, uri: Uri, body: Bytes| async move {
+                let path = uri.path().trim_start_matches('/').to_string();
+                match method {
+                    Method::PUT => {
+                        store.lock().unwrap().insert(path, body.to_vec());
+                        (StatusCode::OK, Vec::new())
+                    }
+                    Method::GET => match store.lock().unwrap().get(&path).cloned() {
+                        Some(bytes) => (StatusCode::OK, bytes),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    },
+                    _ => (StatusCode::METHOD_NOT_ALLOWED, Vec::new()),
+                }
+            },
+        )
+        .with_state(store_clone);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let r2 = Arc::new(R2Client::forTests(R2Config {
+        endpoint: format!("http://{host}"),
+        host,
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        runs_bucket: "runs".into(),
+        replays_bucket: "replays".into(),
+        shares_bucket: "shares".into(),
+        crashes_bucket: "crashes".into(),
+    }));
+
+    let root = std::env::temp_dir().join(format!("umamoe-micro-due-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    std::fs::File::create(root.join(WORK_DIR_SENTINEL))?;
+    let work_dir = WorkDir::new(
+        Some(root.clone()),
+        Duration::from_secs(2),
+        Duration::from_secs(30),
+    );
+
+    let run_pack = Uuid::new_v4();
+    let run_retry = Uuid::new_v4();
+    let micro_due = chrono::DateTime::parse_from_rfc3339("2026-12-30T10:00:00.750000Z")?
+        .with_timezone(&chrono::Utc);
+    let prefix_pack = format!("u/123456789/runs/manual/2026-12/{run_pack}");
+    let prefix_retry = format!("u/123456789/runs/manual/2026-12/{run_retry}");
+
+    let turn_line = serde_json::to_vec(&json!({
+        "turn_doc": { "v": 2, "turn": 1, "captured_at": "2026-12-30T09:59:00Z", "payload": { "speed": 100 } }
+    }))?;
+    assert!(
+        work_dir
+            .appendJsonlLines("123456789", &format!("{prefix_pack}.jsonl"), &[turn_line])
+            .await
+    );
+
+    for (id, prefix) in [(run_pack, &prefix_pack), (run_retry, &prefix_retry)] {
+        sqlx::query(
+            "INSERT INTO training_runs (
+                 run_id, account_id, scenario_id, region, run_mode, status,
+                 final_stats, deck, parents, sparks, summary_metrics,
+                 saved_turns, last_turn, r2_prefix, compaction_due
+             ) VALUES (
+                 $1, '123456789', 5, 'global', 'manual', 'completed',
+                 '{}'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb,
+                 '{1}', 1, $2, $3
+             )",
+        )
+        .bind(id)
+        .bind(prefix)
+        .bind(micro_due)
+        .execute(&db)
+        .await?;
+        sqlx::query("INSERT INTO career_checks (run_id, pack_due) VALUES ($1, $2)")
+            .bind(id)
+            .bind(micro_due)
+            .execute(&db)
+            .await?;
+    }
+
+    let claimed = claimDueBatch(&db, 10).await?;
+    assert_eq!(claimed.len(), 2);
+
+    let retry_log = claimed.iter().find(|c| c.run_id == run_retry).unwrap();
+    markPackRetry(&db, run_retry, retry_log.compaction_due).await?;
+    type RetryDueRow = (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    );
+    let (retry_compaction_due, retry_pack_due, retry_packing_until): RetryDueRow = sqlx::query_as(
+        "SELECT tr.compaction_due, cc.pack_due, cc.packing_until \
+         FROM training_runs tr JOIN career_checks cc ON cc.run_id = tr.run_id \
+         WHERE tr.run_id = $1",
+    )
+    .bind(run_retry)
+    .fetch_one(&db)
+    .await?;
+    assert!(retry_compaction_due.unwrap() > micro_due);
+    assert!(retry_pack_due.unwrap() > micro_due);
+    assert!(retry_packing_until.is_none());
+
+    let pack_log = claimed.iter().find(|c| c.run_id == run_pack).unwrap();
+    packOne(&db, &r2, &work_dir, pack_log, Duration::ZERO).await?;
+    let (cleared_compaction_due, cleared_pack_due): (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) = sqlx::query_as(
+        "SELECT tr.compaction_due, cc.pack_due \
+         FROM training_runs tr JOIN career_checks cc ON cc.run_id = tr.run_id \
+         WHERE tr.run_id = $1",
+    )
+    .bind(run_pack)
+    .fetch_one(&db)
+    .await?;
+    assert!(cleared_compaction_due.is_none());
+    assert!(cleared_pack_due.is_none());
+
+    sqlx::query("UPDATE training_runs SET log_prints = '{1, 2}' WHERE run_id = $1")
+        .bind(run_pack)
+        .execute(&db)
+        .await?;
+    let after_prints_due: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT compaction_due FROM training_runs WHERE run_id = $1")
+            .bind(run_pack)
+            .fetch_one(&db)
+            .await?;
+    assert!(after_prints_due.is_none());
 
     let _ = std::fs::remove_dir_all(&root);
     Ok(())

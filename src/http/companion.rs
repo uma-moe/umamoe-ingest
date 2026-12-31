@@ -153,6 +153,7 @@ pub async fn trainingRun(
     companion::ingestTrainingRun(
         &state.db,
         state.r2.as_deref(),
+        Some(&state.work_dir),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
@@ -172,6 +173,7 @@ pub async fn trainingRunTurn(
     companion::ingestTrainingRunTurns(
         &state.db,
         state.r2.as_deref(),
+        Some(&state.work_dir),
         authenticated.user_id,
         params.account_id.as_deref(),
         req,
@@ -520,6 +522,7 @@ async fn executeBatchItem(
             let resp = companion::ingestTrainingRun(
                 &state.db,
                 state.r2.as_deref(),
+                Some(&state.work_dir),
                 user_id,
                 account_id,
                 req,
@@ -534,6 +537,7 @@ async fn executeBatchItem(
             let resp = companion::ingestTrainingRunTurns(
                 &state.db,
                 state.r2.as_deref(),
+                Some(&state.work_dir),
                 user_id,
                 account_id,
                 req,

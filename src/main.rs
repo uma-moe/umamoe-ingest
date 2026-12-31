@@ -85,10 +85,6 @@ async fn main() {
         None => info!("COMPANION_SIGNED_FROM is not set; older versions of Umapyon can upload"),
     }
 
-    if let Some(r2) = &r2 {
-        tokio::spawn(run_log::mergeLogs(db.clone(), r2.clone()));
-    }
-
     let work_dir = WorkDir::fromEnv();
     if let Some(root) = work_dir.root() {
         info!(path = %root.display(), "Companion working folder configured");
@@ -96,6 +92,11 @@ async fn main() {
     } else {
         info!("COMPANION_WORK_DIR is not set; using R2-only companion storage");
     }
+
+    if let Some(r2) = &r2 {
+        tokio::spawn(run_log::packLogs(db.clone(), r2.clone(), work_dir.clone()));
+    }
+    run_log::spawnIdleCareerSweepLoop(db.clone());
 
     let state = AppState {
         db,
