@@ -101,7 +101,7 @@ impl Site {
             .await
             .unwrap();
         sqlx::raw_sql(
-            "CREATE TEMPORARY TABLE race_replays (replay_id UUID PRIMARY KEY, account_id TEXT, \
+            "CREATE TEMPORARY TABLE races (replay_id UUID PRIMARY KEY, account_id TEXT, \
                  race_room BYTEA, race_print BYTEA, race_findings TEXT[], \
                  race_confirmed BOOLEAN NOT NULL DEFAULT FALSE); \
              CREATE TEMPORARY TABLE trainer (account_id TEXT PRIMARY KEY, name TEXT); \
@@ -124,7 +124,7 @@ impl Site {
 
     async fn upload(&self, account_id: usize, payload: &Value) -> Uuid {
         let (replay_id, account_id) = (Uuid::new_v4(), account_id.to_string());
-        sqlx::query("INSERT INTO race_replays (replay_id, account_id) VALUES ($1, $2)")
+        sqlx::query("INSERT INTO races (replay_id, account_id) VALUES ($1, $2)")
             .bind(replay_id)
             .bind(&account_id)
             .execute(&self.db)
@@ -145,13 +145,12 @@ impl Site {
     }
 
     async fn expect(&self, replay_id: Uuid, is_confirmed: bool, findings: &[&str]) {
-        let judged: (bool, Vec<String>) = sqlx::query_as(
-            "SELECT race_confirmed, race_findings FROM race_replays WHERE replay_id = $1",
-        )
-        .bind(replay_id)
-        .fetch_one(&self.db)
-        .await
-        .unwrap();
+        let judged: (bool, Vec<String>) =
+            sqlx::query_as("SELECT race_confirmed, race_findings FROM races WHERE replay_id = $1")
+                .bind(replay_id)
+                .fetch_one(&self.db)
+                .await
+                .unwrap();
         let findings = findings.iter().map(|name| (*name).to_owned()).collect();
         assert_eq!(judged, (is_confirmed, findings));
     }
@@ -175,7 +174,7 @@ async fn twoPlayersConfirmTheirRace() {
     let forged = changed(2, "/race_horse_data_array/8/speed", json!(2000));
     let third = site.upload(2, &forged).await;
     site.expect(third, false, &["room_differs"]).await;
-    sqlx::query("DELETE FROM race_replays WHERE replay_id = $1")
+    sqlx::query("DELETE FROM races WHERE replay_id = $1")
         .bind(second)
         .execute(&site.db)
         .await
@@ -444,7 +443,7 @@ async fn teamTrialsWritesFindingsWithoutARoom() {
     let clean = site.upload(0, &teamTrials(2)).await;
     site.expect(clean, false, &[]).await;
     let room: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT race_room FROM race_replays WHERE replay_id = $1")
+        sqlx::query_scalar("SELECT race_room FROM races WHERE replay_id = $1")
             .bind(clean)
             .fetch_one(&site.db)
             .await

@@ -820,7 +820,7 @@ async fn planReadyCareerSets(
         HashSet::new()
     } else {
         sqlx::query_scalar::<_, Uuid>(
-            "SELECT run_id FROM training_runs \
+            "SELECT run_id FROM careers \
              WHERE run_id = ANY($1) AND status IN ('completed', 'abandoned')",
         )
         .bind(&candidate_run_ids)

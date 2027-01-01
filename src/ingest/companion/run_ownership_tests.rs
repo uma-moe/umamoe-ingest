@@ -1,6 +1,10 @@
-use super::{fetchExistingRunState, ingestRaceReplay, ingestTrainingRun, ingestTrainingRunTurns};
-use crate::r2::{R2Client, R2Config};
-use crate::types::companion::TrainingRunIngestRequest;
+use super::{
+    fetchExistingRunState, ingestCmResult, ingestRaceReplay, ingestTrainingRun,
+    ingestTrainingRunTurns, syncTrainingRunsFromVeterans,
+};
+use crate::r2::{decompressBytes, R2Client, R2Config};
+use crate::types::companion::{CmResultIngestRequest, TrainingRunIngestRequest};
+use chrono::NaiveDate;
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
@@ -28,31 +32,136 @@ async fn openDb() -> anyhow::Result<PgPool> {
     sqlx::raw_sql(
         "CREATE TEMP TABLE linked_accounts(account_id text, user_id uuid, verification_status text);
          CREATE TEMP TABLE companion_sync_prefs(
-             account_id text, sync_training_runs boolean, sync_replays boolean
+             account_id text, sync_training_runs boolean, sync_replays boolean,
+             sync_cm_results boolean
          );
-         CREATE TEMP TABLE training_runs (
-             run_id uuid PRIMARY KEY, account_id varchar, trained_chara_id bigint, card_id int,
-             scenario_id int, region varchar, run_mode varchar, status varchar,
-             has_turn_log boolean, turn_count int, last_turn int, saved_turns smallint[] NOT NULL DEFAULT '{}',
-             r2_key text, r2_prefix text, r2_turns_prefix text, r2_size_bytes bigint,
-             rank_score bigint, luck_score double precision,
-             final_stats jsonb NOT NULL DEFAULT '{}'::jsonb, deck jsonb NOT NULL DEFAULT '[]'::jsonb,
-             deck_card_ids int[], deck_limit_breaks smallint[],
-             speed int, stamina int, power int, guts int, wit int, total_stats int,
-             blue_stars smallint, pink_stars smallint, talent_level smallint, final_skill_ids int[],
-             parents jsonb NOT NULL DEFAULT '[]'::jsonb, sparks jsonb NOT NULL DEFAULT '{}'::jsonb,
-             summary_metrics jsonb NOT NULL DEFAULT '{}'::jsonb, compaction_due timestamptz,
-             r2_log_key text,
-             visibility varchar, share_scope varchar, redact_trainer boolean,
-             rollup_counted boolean, started_at timestamptz, completed_at timestamptz,
-             updated_at timestamptz, signed boolean NOT NULL DEFAULT FALSE
+         CREATE TEMP TABLE careers (
+             run_id uuid PRIMARY KEY,
+             account_id varchar(255) NOT NULL,
+             region varchar(16) NOT NULL CHECK (region IN ('global', 'jp')),
+             run_mode varchar(16) NOT NULL CHECK (run_mode IN ('manual', 'independent')),
+             status varchar(16) NOT NULL CHECK (status IN ('in_progress', 'completed', 'abandoned')),
+             scenario_id integer NOT NULL,
+             card_id integer,
+             trained_chara_id bigint,
+             started_at timestamptz(0),
+             completed_at timestamptz(0),
+             created_at timestamptz(0) NOT NULL,
+             updated_at timestamptz(0) NOT NULL,
+             has_turn_log boolean NOT NULL,
+             turn_count smallint NOT NULL,
+             last_turn smallint,
+             rank_score integer,
+             luck_score double precision,
+             speed smallint,
+             stamina smallint,
+             power smallint,
+             guts smallint,
+             wit smallint,
+             deck_card_ids integer[] NOT NULL,
+             deck_limit_breaks smallint[],
+             talent_level smallint,
+             final_skill_ids integer[],
+             fans bigint,
+             races_run smallint,
+             unspent_sp integer,
+             blue_type varchar(16),
+             blue_stars smallint,
+             pink_type varchar(16),
+             pink_stars smallint,
+             green_stars smallint,
+             white_count smallint,
+             sparks_3star smallint,
+             factor_ids integer[],
+             factor_levels smallint[],
+             extra jsonb,
+             historical_log_score smallint,
+             historical_log_score_runs integer,
+             current_log_score smallint,
+             log_score_locked_at timestamptz(0),
+             signed boolean NOT NULL,
+             received_at timestamptz(0),
+             log_verdict varchar(16) CHECK (log_verdict IN ('passed', 'incomplete', 'failed')),
+             log_findings text[],
+             bot_verification varchar(16) NOT NULL CHECK (bot_verification IN ('verified', 'mismatch', 'unseen')),
+             bot_checked_at timestamptz(0),
+             file_format smallint NOT NULL DEFAULT 0,
+             file_month date,
+             file_bytes integer,
+             share_id varchar(32),
+             visibility varchar(16) NOT NULL CHECK (visibility IN ('private', 'unlisted', 'public')),
+             share_scope varchar(16) NOT NULL CHECK (share_scope IN ('summary_only', 'full_replay')),
+             redact_trainer boolean NOT NULL,
+             auto_shared boolean NOT NULL,
+             sharing_decided boolean NOT NULL
          );
-         CREATE TEMP TABLE race_replays (
-             replay_id uuid PRIMARY KEY, account_id varchar, race_kind varchar, race_id bigint,
-             cm_id int, round_no smallint, race_num smallint, room_id bigint, course_id int,
-             random_seed int, setup_json jsonb, sim_status varchar, r2_key text,
-             r2_size_bytes bigint, summary jsonb, visibility varchar, redact_trainer boolean,
-             recorded_at timestamptz, signed boolean NOT NULL DEFAULT FALSE
+         CREATE TEMP TABLE career_checks (
+             run_id uuid PRIMARY KEY,
+             saved_turns smallint[] NOT NULL DEFAULT '{}',
+             pack_due timestamptz(0),
+             packing_until timestamptz(0),
+             rollup_counted boolean NOT NULL,
+             log_check jsonb,
+             log_prints integer[]
+         );
+         CREATE TEMP TABLE races (
+             replay_id uuid PRIMARY KEY,
+             account_id varchar(255) NOT NULL,
+             race_kind varchar(32) NOT NULL,
+             race_id bigint,
+             cm_id integer,
+             round_no smallint,
+             race_num smallint,
+             room_id bigint,
+             course_id integer,
+             random_seed integer,
+             recorded_at timestamptz(0) NOT NULL,
+             created_at timestamptz(0) NOT NULL,
+             updated_at timestamptz(0) NOT NULL,
+             has_overview boolean NOT NULL DEFAULT FALSE,
+             overview_due timestamptz(0) NOT NULL,
+             race_instance_id integer,
+             distance smallint,
+             runner_count smallint,
+             won boolean,
+             best_rank smallint,
+             best_card_id integer,
+             winner_card_id integer,
+             margin_ms integer,
+             average_finish_ms integer,
+             lineup_card_ids integer[],
+             lineup_ranks smallint[],
+             rounds smallint,
+             total_score bigint,
+             own_gates smallint[],
+             extra jsonb,
+             sim_status varchar(16) NOT NULL,
+             sim_engine_build varchar(64),
+             sim_verified_at timestamptz(0),
+             sim_validation jsonb,
+             signed boolean NOT NULL,
+             race_room bytea,
+             race_print bytea,
+             race_findings text[],
+             race_confirmed boolean NOT NULL,
+             recording_key text,
+             recording_bytes bigint,
+             share_id varchar(32),
+             visibility varchar(16) NOT NULL CHECK (visibility IN ('private', 'unlisted', 'public')),
+             redact_trainer boolean NOT NULL,
+             auto_shared boolean NOT NULL,
+             sharing_decided boolean NOT NULL
+         );
+         CREATE TEMP TABLE race_dictionaries (
+             dictionary_id smallint PRIMARY KEY,
+             data bytea NOT NULL,
+             created_at timestamptz(0) NOT NULL DEFAULT NOW()
+         );
+         CREATE TEMP TABLE race_setups (
+             replay_id uuid PRIMARY KEY,
+             format smallint NOT NULL,
+             dictionary_id smallint REFERENCES race_dictionaries (dictionary_id),
+             setup bytea NOT NULL
          );",
     )
     .execute(&db)
@@ -135,7 +244,7 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
     let run_id = Uuid::new_v4();
     let state = || {
         sqlx::query_scalar::<_, Value>(
-            "SELECT jsonb_agg(jsonb_build_array(account_id, status, summary_metrics)) FROM training_runs",
+            "SELECT jsonb_agg(jsonb_build_array(account_id, status, fans)) FROM careers",
         )
         .fetch_one(&db)
     };
@@ -163,10 +272,7 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
         .unwrap_err()
         .to_string()
         .contains("run_id already exists for another account"));
-    assert_eq!(
-        state().await?,
-        json!([["owner", "in_progress", {"fans": 1000}]])
-    );
+    assert_eq!(state().await?, json!([["owner", "in_progress", 1000]]));
     assert!(fetchExistingRunState(&db, "stranger", run_id)
         .await
         .is_err());
@@ -183,12 +289,9 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
         request(run_id, "abandoned", 2000),
     )
     .await?;
-    assert_eq!(
-        state().await?,
-        json!([["owner", "abandoned", {"fans": 2000}]])
-    );
+    assert_eq!(state().await?, json!([["owner", "abandoned", 2000]]));
 
-    sqlx::query("UPDATE training_runs SET status = 'completed'")
+    sqlx::query("UPDATE careers SET status = 'completed'")
         .execute(&db)
         .await?;
     ingestTrainingRun(
@@ -200,15 +303,11 @@ async fn anotherAccountCannotOverwriteARun() -> anyhow::Result<()> {
         request(run_id, "abandoned", 3000),
     )
     .await?;
-    assert_eq!(
-        state().await?,
-        json!([["owner", "completed", {"fans": 2000}]])
-    );
+    assert_eq!(state().await?, json!([["owner", "completed", 2000]]));
 
     Ok(())
 }
 
-/// Storage that takes everything.
 async fn openStorage() -> anyhow::Result<R2Client> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let host = listener.local_addr()?.to_string();
@@ -227,7 +326,6 @@ async fn openStorage() -> anyhow::Result<R2Client> {
     }))
 }
 
-/// The backend removes unsigned runs after a while, so the mark has to be stored with the record.
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn onlyRecordsWithoutAnyUnsignedUploadAreSigned() -> anyhow::Result<()> {
@@ -269,12 +367,11 @@ async fn onlyRecordsWithoutAnyUnsignedUploadAreSigned() -> anyhow::Result<()> {
             ingestTrainingRunTurns(&db, Some(&storage), None, user, None, turns).await?;
         }
         for id in [run_id, turns_id] {
-            let signed = isSigned("training_runs", "run_id", id).await?;
+            let signed = isSigned("careers", "run_id", id).await?;
             assert_eq!(signed, expected, "{uploads:?}");
         }
     }
 
-    // A stored race never changes, so its first upload decides.
     for first in [true, false] {
         let replay_id = Uuid::new_v4();
         for is_signed in [first, !first] {
@@ -283,10 +380,7 @@ async fn onlyRecordsWithoutAnyUnsignedUploadAreSigned() -> anyhow::Result<()> {
             replay.is_signed = is_signed;
             ingestRaceReplay(&db, None, None, true, user, None, replay).await?;
         }
-        assert_eq!(
-            isSigned("race_replays", "replay_id", replay_id).await?,
-            first
-        );
+        assert_eq!(isSigned("races", "replay_id", replay_id).await?, first);
     }
     Ok(())
 }
@@ -343,7 +437,6 @@ async fn completedRunWritesOnlyRegionRollup() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Storage that keeps what it is given.
 async fn openRealStorage() -> anyhow::Result<(std::sync::Arc<R2Client>, std::sync::Arc<Files>)> {
     use axum::{body::Bytes, extract::State, http::StatusCode, response::IntoResponse};
 
@@ -394,27 +487,10 @@ type Files = std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>;
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
     use crate::ingest::run_log::{claimDueBatch, packOne};
-    use crate::r2::decompressBytes;
     use crate::workdir::WorkDir;
     use std::time::Duration;
 
     let (db, (storage, files)) = (openDb().await?, openRealStorage().await?);
-    sqlx::raw_sql(
-        "ALTER TABLE training_runs
-             ADD COLUMN IF NOT EXISTS r2_log_key text,
-             ADD COLUMN IF NOT EXISTS r2_archived_key text,
-             ADD COLUMN IF NOT EXISTS share_id varchar,
-             ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT NOW();
-         CREATE TEMP TABLE career_checks (
-             run_id uuid PRIMARY KEY,
-             saved_turns smallint[] NOT NULL DEFAULT '{}',
-             pack_due timestamptz,
-             packing_until timestamptz,
-             rollup_counted boolean NOT NULL DEFAULT FALSE
-         );",
-    )
-    .execute(&db)
-    .await?;
     let user = Uuid::new_v4();
     sqlx::query("INSERT INTO linked_accounts VALUES ('owner', $1, 'verified')")
         .bind(user)
@@ -433,21 +509,12 @@ async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
             anyhow::Ok(())
         }
     };
-    let syncDueNow = || {
+    let makeDueNow = || {
         let db = db.clone();
         async move {
             sqlx::query(
-                "INSERT INTO career_checks (run_id, pack_due)
-                 SELECT run_id, CASE WHEN compaction_due IS NOT NULL THEN NOW() END
-                 FROM training_runs WHERE run_id = $1
-                 ON CONFLICT (run_id) DO UPDATE SET pack_due = EXCLUDED.pack_due",
-            )
-            .bind(run_id)
-            .execute(&db)
-            .await?;
-            sqlx::query(
-                "UPDATE training_runs SET compaction_due = (SELECT pack_due FROM career_checks WHERE run_id = $1)
-                 WHERE run_id = $1 AND compaction_due IS NOT NULL",
+                "UPDATE career_checks SET pack_due = date_trunc('second', NOW()) \
+                 WHERE run_id = $1 AND pack_due IS NOT NULL",
             )
             .bind(run_id)
             .execute(&db)
@@ -483,7 +550,8 @@ async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
     };
     let due = || {
         sqlx::query_as::<_, (bool, bool)>(
-            "SELECT compaction_due IS NOT NULL, r2_log_key IS NOT NULL FROM training_runs",
+            "SELECT cc.pack_due IS NOT NULL, c.file_format = 1 \
+             FROM careers c JOIN career_checks cc ON cc.run_id = c.run_id",
         )
         .fetch_one(&db)
     };
@@ -491,16 +559,16 @@ async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
     for turn in [2, 1, 10] {
         upload(turn).await?;
     }
-    syncDueNow().await?;
-    assert_eq!(runPack().await?, 0, "it is still being played");
+    makeDueNow().await?;
+    assert_eq!(runPack().await?, 0);
 
-    sqlx::query("UPDATE training_runs SET rollup_counted = TRUE")
+    sqlx::query("UPDATE career_checks SET rollup_counted = TRUE")
         .execute(&db)
         .await?;
     let mut run = request(run_id, "completed", 1000);
     run.run_mode = serde_json::from_value(json!("manual"))?;
     ingestTrainingRun(&db, Some(&storage), None, user, None, run).await?;
-    syncDueNow().await?;
+    makeDueNow().await?;
     assert_eq!(due().await?, (true, false));
     assert_eq!(runPack().await?, 1);
     assert_eq!(merged(), Some(vec![1, 2, 10]));
@@ -508,12 +576,8 @@ async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
     assert_eq!(runPack().await?, 0);
 
     upload(5).await?;
-    syncDueNow().await?;
-    assert_eq!(
-        due().await?,
-        (true, true),
-        "the old file serves until the new one is there"
-    );
+    makeDueNow().await?;
+    assert_eq!(due().await?, (true, true));
     assert_eq!(runPack().await?, 1);
     assert_eq!(merged(), Some(vec![1, 2, 5, 10]));
     assert_eq!(due().await?, (false, true));
@@ -523,15 +587,9 @@ async fn aFinishedCareerBecomesOneFile() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn localArchiveUpgradesInProgressAndAbandonedRuns() -> anyhow::Result<()> {
-    let (db, storage) = (openDb().await?, openStorage().await?);
+    let (db, (storage, files)) = (openDb().await?, openRealStorage().await?);
     sqlx::raw_sql(
-        "ALTER TABLE training_runs
-             ADD COLUMN created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-             ADD COLUMN log_check jsonb,
-             ADD COLUMN log_verdict text,
-             ADD COLUMN log_findings text[],
-             ADD COLUMN log_prints int[];
-         CREATE TEMP TABLE trainer_run_region_rollup (
+        "CREATE TEMP TABLE trainer_run_region_rollup (
              account_id varchar, region varchar, scenario_id int, run_mode varchar,
              run_count bigint, best_rank_score bigint, rank_score_sum bigint,
              total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
@@ -597,7 +655,7 @@ async fn localArchiveUpgradesInProgressAndAbandonedRuns() -> anyhow::Result<()> 
         initial.is_signed = true;
         ingestTrainingRunTurns(&db, Some(&storage), None, user, None, initial).await?;
         if initial_status == "abandoned" {
-            sqlx::query("UPDATE training_runs SET status = 'abandoned' WHERE run_id = $1")
+            sqlx::query("UPDATE careers SET status = 'abandoned' WHERE run_id = $1")
                 .bind(run_id)
                 .execute(&db)
                 .await?;
@@ -622,20 +680,19 @@ async fn localArchiveUpgradesInProgressAndAbandonedRuns() -> anyhow::Result<()> 
             }
         }))?;
         archive.is_signed = true;
-        ingestTrainingRun(&db, Some(&storage), None, user, None, archive).await?;
+        let resp = ingestTrainingRun(&db, Some(&storage), None, user, None, archive).await?;
 
         let row: Value = sqlx::query_scalar(
             "SELECT jsonb_build_object(
-                 'status', status,
-                 'signed', signed,
-                 'turn_count', turn_count,
-                 'rank_score', rank_score,
-                 'import_source', summary_metrics->>'import_source',
-                 'fans', summary_metrics->'fans',
-                 'has_compaction', compaction_due IS NOT NULL,
-                 'log_verdict', log_verdict,
-                 'log_findings', log_findings
-             ) FROM training_runs WHERE run_id = $1",
+                 'status', c.status,
+                 'signed', c.signed,
+                 'turn_count', c.turn_count,
+                 'rank_score', c.rank_score,
+                 'fans', c.fans,
+                 'has_pack_due', cc.pack_due IS NOT NULL,
+                 'log_verdict', c.log_verdict,
+                 'log_findings', c.log_findings
+             ) FROM careers c JOIN career_checks cc ON cc.run_id = c.run_id WHERE c.run_id = $1",
         )
         .bind(run_id)
         .fetch_one(&db)
@@ -644,11 +701,19 @@ async fn localArchiveUpgradesInProgressAndAbandonedRuns() -> anyhow::Result<()> 
         assert_eq!(row["signed"], true, "{initial_status}");
         assert_eq!(row["turn_count"], 2, "{initial_status}");
         assert_eq!(row["rank_score"], 1000, "{initial_status}");
-        assert_eq!(row["import_source"], "local_archive", "{initial_status}");
         assert_eq!(row["fans"], 500, "{initial_status}");
-        assert_eq!(row["has_compaction"], true, "{initial_status}");
+        assert_eq!(row["has_pack_due"], true, "{initial_status}");
         assert_eq!(row["log_verdict"], "passed", "{initial_status}");
         assert_eq!(row["log_findings"], json!([]), "{initial_status}");
+
+        let meta_key = format!("/runs/{}", resp.r2_key.as_deref().unwrap());
+        let packed = files.lock().unwrap().get(&meta_key).unwrap().clone();
+        let meta_doc: Value = serde_json::from_slice(&decompressBytes(&packed)?)?;
+        assert_eq!(
+            meta_doc["summary_metrics"]["import_source"], "local_archive",
+            "{initial_status}"
+        );
+        assert_eq!(meta_doc["summary_metrics"]["fans"], 500, "{initial_status}");
     }
     Ok(())
 }
@@ -663,21 +728,6 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
     use std::time::Duration;
 
     let db = openDb().await?;
-    sqlx::raw_sql(
-        "CREATE TEMP TABLE race_dictionaries (
-             dictionary_id smallint PRIMARY KEY,
-             data bytea NOT NULL,
-             created_at timestamptz NOT NULL DEFAULT NOW()
-         );
-         CREATE TEMP TABLE race_setups (
-             replay_id uuid PRIMARY KEY,
-             format smallint NOT NULL,
-             dictionary_id smallint REFERENCES race_dictionaries (dictionary_id),
-             setup bytea NOT NULL
-         );",
-    )
-    .execute(&db)
-    .await?;
 
     type CapturedPut = (String, Option<String>, Option<String>);
     let captured_puts: Arc<Mutex<Vec<CapturedPut>>> = Arc::new(Mutex::new(Vec::new()));
@@ -742,6 +792,10 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
         "replay_id": replay_id,
         "race_kind": "cm",
         "cm_id": 24,
+        "summary": {
+            "own_gates": [1, 4, 7],
+            "race_instance_id": 600027
+        },
         "replay_payload": {
             "room_info": { "room_id": 1001, "random_seed": 42, "race_scenario": "fake_scenario" },
             "race_horse_data_array": [{ "frame_order": 1, "card_id": 100101, "unknown_runner_tag": "x" }]
@@ -767,13 +821,34 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
             .bind(replay_id)
             .fetch_one(&db)
             .await?;
-    let setup_json: Value =
-        sqlx::query_scalar("SELECT setup_json FROM race_replays WHERE replay_id = $1")
-            .bind(replay_id)
-            .fetch_one(&db)
-            .await?;
     assert_eq!(dict_id, None);
-    assert_eq!(unpackSetup(format, &packed, None)?, setup_json);
+    assert_eq!(
+        unpackSetup(format, &packed, None)?,
+        json!({
+            "room_info": { "room_id": 1001, "random_seed": 42 },
+            "race_horse_data_array": [{ "frame_order": 1, "card_id": 100101, "unknown_runner_tag": "x" }]
+        })
+    );
+
+    type RaceMetaRow = (Option<Vec<i16>>, Option<Value>, Option<String>, bool, bool);
+    let (own_gates, extra, recording_key, has_overview, is_neg_inf): RaceMetaRow = sqlx::query_as(
+        "SELECT own_gates, extra, recording_key, has_overview, overview_due = '-infinity'::timestamptz \
+         FROM races WHERE replay_id = $1",
+    )
+    .bind(replay_id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(own_gates, Some(vec![1, 4, 7]));
+    assert_eq!(
+        extra,
+        Some(json!({
+            "summary": { "race_instance_id": 600027 },
+            "summary_omit": ["cm_id", "room_id", "random_seed"]
+        }))
+    );
+    assert_eq!(recording_key.as_deref(), Some(key));
+    assert!(!has_overview);
+    assert!(is_neg_inf);
 
     let disabled_resp = ingestRaceReplay(
         &db,
@@ -842,7 +917,6 @@ async fn replayIngestUsesWorkDirAndRaceSetupsWithR2Fallback() -> anyhow::Result<
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn careerWorkDirPackingAndIndependentLogZst() -> anyhow::Result<()> {
     use crate::ingest::run_log::{claimDueBatch, packOne};
-    use crate::r2::decompressBytes;
     use crate::types::workdir::WORK_DIR_SENTINEL;
     use crate::workdir::WorkDir;
     use axum::body::Bytes;
@@ -854,16 +928,7 @@ async fn careerWorkDirPackingAndIndependentLogZst() -> anyhow::Result<()> {
 
     let db = openDb().await?;
     sqlx::raw_sql(
-        "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS r2_log_key text, ADD COLUMN IF NOT EXISTS r2_archived_key text,
-             ADD COLUMN IF NOT EXISTS share_id varchar, ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT NOW();
-         CREATE TEMP TABLE trainer_run_analytics_rollup (
-             account_id varchar, scenario_id int, run_mode varchar,
-             run_count bigint, best_rank_score bigint, rank_score_sum bigint,
-             total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
-             last_run_at timestamptz, updated_at timestamptz,
-             PRIMARY KEY (account_id, scenario_id, run_mode)
-         );
-         CREATE TEMP TABLE trainer_run_region_rollup (
+        "CREATE TEMP TABLE trainer_run_region_rollup (
              account_id varchar, region varchar, scenario_id int, run_mode varchar,
              run_count bigint, best_rank_score bigint, rank_score_sum bigint,
              total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
@@ -871,13 +936,6 @@ async fn careerWorkDirPackingAndIndependentLogZst() -> anyhow::Result<()> {
              pink_3star_count bigint, pink_recorded_count bigint,
              last_run_at timestamptz, updated_at timestamptz,
              PRIMARY KEY (account_id, region, scenario_id, run_mode)
-         );
-         CREATE TEMP TABLE career_checks (
-             run_id uuid PRIMARY KEY,
-             saved_turns smallint[] NOT NULL DEFAULT '{}',
-             pack_due timestamptz,
-             packing_until timestamptz,
-             rollup_counted boolean NOT NULL DEFAULT FALSE
          );",
     )
     .execute(&db)
@@ -961,6 +1019,11 @@ async fn careerWorkDirPackingAndIndependentLogZst() -> anyhow::Result<()> {
     .await?;
     let ind_key = ind_resp.r2_key.as_deref().unwrap();
     assert!(ind_key.ends_with("/log.json.zst"));
+    let ind_format: i16 = sqlx::query_scalar("SELECT file_format FROM careers WHERE run_id = $1")
+        .bind(ind_id)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(ind_format, 1);
     {
         let map = store.lock().unwrap();
         let (ct, ce, bytes) = map.get(&format!("runs/{ind_key}")).unwrap();
@@ -1008,24 +1071,41 @@ async fn careerWorkDirPackingAndIndependentLogZst() -> anyhow::Result<()> {
     )
     .await?;
 
-    sqlx::query("INSERT INTO career_checks (run_id, pack_due) VALUES ($1, NOW())")
-        .bind(manual_id)
-        .execute(&db)
-        .await?;
+    sqlx::query(
+        "UPDATE career_checks SET pack_due = date_trunc('second', NOW()) WHERE run_id = $1",
+    )
+    .bind(manual_id)
+    .execute(&db)
+    .await?;
     let claimed = claimDueBatch(&db, 10).await?;
     assert_eq!(claimed.len(), 1);
     packOne(&db, &r2, &work_dir, &claimed[0], Duration::ZERO).await?;
 
-    let packed_key: String =
-        sqlx::query_scalar("SELECT r2_log_key FROM training_runs WHERE run_id = $1")
+    let (file_format, file_bytes): (i16, Option<i32>) =
+        sqlx::query_as("SELECT file_format, file_bytes FROM careers WHERE run_id = $1")
             .bind(manual_id)
             .fetch_one(&db)
             .await?;
-    assert!(packed_key.ends_with("/log.json.zst"));
+    assert_eq!(file_format, 1);
+    assert!(file_bytes.unwrap_or(0) > 0);
     assert!(work_dir
         .readBytes("runs", &format!("{prefix}.packing.jsonl"))
         .await?
         .is_none());
+
+    let packed_bytes = store
+        .lock()
+        .unwrap()
+        .get(&format!("runs/{prefix}/log.json.zst"))
+        .unwrap()
+        .2
+        .clone();
+    let parsed_manual: Value = serde_json::from_slice(&decompressBytes(&packed_bytes)?)?;
+    assert_eq!(parsed_manual["run"]["summary_metrics"]["fans"], 7000);
+    assert_eq!(
+        parsed_manual["run"]["summary_metrics"]["career_static"]["ok"],
+        true
+    );
 
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
@@ -1045,20 +1125,6 @@ async fn packOneClearsMicrosecondCompactionDueAndMarkPackRetryAdvances() -> anyh
     use std::time::Duration;
 
     let db = openDb().await?;
-    sqlx::raw_sql(
-        "ALTER TABLE training_runs ADD COLUMN IF NOT EXISTS r2_log_key text, ADD COLUMN IF NOT EXISTS r2_archived_key text,
-             ADD COLUMN IF NOT EXISTS share_id varchar, ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT NOW(),
-             ADD COLUMN IF NOT EXISTS log_prints integer[];
-         CREATE TEMP TABLE career_checks (
-             run_id uuid PRIMARY KEY,
-             saved_turns smallint[] NOT NULL DEFAULT '{}',
-             pack_due timestamptz(0),
-             packing_until timestamptz(0),
-             rollup_counted boolean NOT NULL DEFAULT FALSE
-         );",
-    )
-    .execute(&db)
-    .await?;
 
     type Store = Arc<Mutex<HashMap<String, Vec<u8>>>>;
     let store: Store = Arc::new(Mutex::new(HashMap::new()));
@@ -1109,7 +1175,6 @@ async fn packOneClearsMicrosecondCompactionDueAndMarkPackRetryAdvances() -> anyh
     let micro_due = chrono::DateTime::parse_from_rfc3339("2026-12-30T10:00:00.750000Z")?
         .with_timezone(&chrono::Utc);
     let prefix_pack = format!("u/123456789/runs/manual/2026-12/{run_pack}");
-    let prefix_retry = format!("u/123456789/runs/manual/2026-12/{run_retry}");
 
     let turn_line = serde_json::to_vec(&json!({
         "turn_doc": { "v": 2, "turn": 1, "captured_at": "2026-12-30T09:59:00Z", "payload": { "speed": 100 } }
@@ -1120,74 +1185,70 @@ async fn packOneClearsMicrosecondCompactionDueAndMarkPackRetryAdvances() -> anyh
             .await
     );
 
-    for (id, prefix) in [(run_pack, &prefix_pack), (run_retry, &prefix_retry)] {
+    for id in [run_pack, run_retry] {
         sqlx::query(
-            "INSERT INTO training_runs (
-                 run_id, account_id, scenario_id, region, run_mode, status,
-                 final_stats, deck, parents, sparks, summary_metrics,
-                 saved_turns, last_turn, r2_prefix, compaction_due
+            "INSERT INTO careers (
+                 run_id, account_id, region, run_mode, status, scenario_id,
+                 created_at, updated_at, has_turn_log, turn_count, last_turn,
+                 deck_card_ids, signed, bot_verification, file_format, file_month,
+                 visibility, share_scope, redact_trainer, auto_shared, sharing_decided
              ) VALUES (
-                 $1, '123456789', 5, 'global', 'manual', 'completed',
-                 '{}'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb,
-                 '{1}', 1, $2, $3
+                 $1, '123456789', 'global', 'manual', 'completed', 5,
+                 NOW(), NOW(), TRUE, 1, 1,
+                 '{}', FALSE, 'unseen', 0, DATE '2026-12-01',
+                 'private', 'summary_only', FALSE, FALSE, FALSE
              )",
         )
         .bind(id)
-        .bind(prefix)
+        .execute(&db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO career_checks (run_id, saved_turns, pack_due, rollup_counted) \
+             VALUES ($1, '{1}', $2, FALSE)",
+        )
+        .bind(id)
         .bind(micro_due)
         .execute(&db)
         .await?;
-        sqlx::query("INSERT INTO career_checks (run_id, pack_due) VALUES ($1, $2)")
-            .bind(id)
-            .bind(micro_due)
-            .execute(&db)
-            .await?;
     }
 
     let claimed = claimDueBatch(&db, 10).await?;
     assert_eq!(claimed.len(), 2);
 
     let retry_log = claimed.iter().find(|c| c.run_id == run_retry).unwrap();
-    markPackRetry(&db, run_retry, retry_log.compaction_due).await?;
+    markPackRetry(&db, run_retry, retry_log.pack_due).await?;
     type RetryDueRow = (
         Option<chrono::DateTime<chrono::Utc>>,
         Option<chrono::DateTime<chrono::Utc>>,
-        Option<chrono::DateTime<chrono::Utc>>,
     );
-    let (retry_compaction_due, retry_pack_due, retry_packing_until): RetryDueRow = sqlx::query_as(
-        "SELECT tr.compaction_due, cc.pack_due, cc.packing_until \
-         FROM training_runs tr JOIN career_checks cc ON cc.run_id = tr.run_id \
-         WHERE tr.run_id = $1",
-    )
-    .bind(run_retry)
-    .fetch_one(&db)
-    .await?;
-    assert!(retry_compaction_due.unwrap() > micro_due);
+    let (retry_pack_due, retry_packing_until): RetryDueRow =
+        sqlx::query_as("SELECT pack_due, packing_until FROM career_checks WHERE run_id = $1")
+            .bind(run_retry)
+            .fetch_one(&db)
+            .await?;
     assert!(retry_pack_due.unwrap() > micro_due);
     assert!(retry_packing_until.is_none());
 
     let pack_log = claimed.iter().find(|c| c.run_id == run_pack).unwrap();
     packOne(&db, &r2, &work_dir, pack_log, Duration::ZERO).await?;
-    let (cleared_compaction_due, cleared_pack_due): (
-        Option<chrono::DateTime<chrono::Utc>>,
-        Option<chrono::DateTime<chrono::Utc>>,
-    ) = sqlx::query_as(
-        "SELECT tr.compaction_due, cc.pack_due \
-         FROM training_runs tr JOIN career_checks cc ON cc.run_id = tr.run_id \
-         WHERE tr.run_id = $1",
-    )
-    .bind(run_pack)
-    .fetch_one(&db)
-    .await?;
-    assert!(cleared_compaction_due.is_none());
+    let (cleared_pack_due, packed_format): (Option<chrono::DateTime<chrono::Utc>>, i16) =
+        sqlx::query_as(
+            "SELECT cc.pack_due, c.file_format \
+             FROM careers c JOIN career_checks cc ON cc.run_id = c.run_id \
+             WHERE c.run_id = $1",
+        )
+        .bind(run_pack)
+        .fetch_one(&db)
+        .await?;
     assert!(cleared_pack_due.is_none());
+    assert_eq!(packed_format, 1);
 
-    sqlx::query("UPDATE training_runs SET log_prints = '{1, 2}' WHERE run_id = $1")
+    sqlx::query("UPDATE career_checks SET log_prints = '{1, 2}' WHERE run_id = $1")
         .bind(run_pack)
         .execute(&db)
         .await?;
     let after_prints_due: Option<chrono::DateTime<chrono::Utc>> =
-        sqlx::query_scalar("SELECT compaction_due FROM training_runs WHERE run_id = $1")
+        sqlx::query_scalar("SELECT pack_due FROM career_checks WHERE run_id = $1")
             .bind(run_pack)
             .fetch_one(&db)
             .await?;
@@ -1340,8 +1401,17 @@ async fn careerRacesIngestPackMoveAndDirtyRewrite() -> anyhow::Result<()> {
 
     let run_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO training_runs (run_id, account_id, scenario_id, run_mode, status) \
-         VALUES ($1, '123456789', 5, 'manual', 'completed')",
+        "INSERT INTO careers (
+             run_id, account_id, region, run_mode, status, scenario_id,
+             created_at, updated_at, has_turn_log, turn_count, deck_card_ids,
+             signed, bot_verification, file_format,
+             visibility, share_scope, redact_trainer, auto_shared, sharing_decided
+         ) VALUES (
+             $1, '123456789', 'global', 'manual', 'completed', 5,
+             NOW(), NOW(), FALSE, 0, '{}',
+             FALSE, 'unseen', 0,
+             'private', 'summary_only', FALSE, FALSE, FALSE
+         )",
     )
     .bind(run_id)
     .execute(&db)
@@ -1375,7 +1445,7 @@ async fn careerRacesIngestPackMoveAndDirtyRewrite() -> anyhow::Result<()> {
     assert_eq!(res1.inserted, 1);
     assert!(res1.r2_key.as_deref().unwrap().contains("/career/"));
 
-    let normal_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM race_replays")
+    let normal_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM races")
         .fetch_one(&db)
         .await?;
     assert_eq!(normal_count, 0);
@@ -1562,5 +1632,388 @@ async fn careerRacesIngestPackMoveAndDirtyRewrite() -> anyhow::Result<()> {
     assert_eq!(replay_3_waiting, 0);
 
     let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn runningCareerWithoutWorkDirWritesRunJsonGzAndPreservesParentsAndSummaryMetrics(
+) -> anyhow::Result<()> {
+    use crate::ingest::run_log::{claimDueBatch, packOne};
+    use crate::workdir::WorkDir;
+    use std::time::Duration;
+
+    let (db, (storage, files)) = (openDb().await?, openRealStorage().await?);
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE trainer_run_region_rollup (
+             account_id varchar, region varchar, scenario_id int, run_mode varchar,
+             run_count bigint, best_rank_score bigint, rank_score_sum bigint,
+             total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
+             blue_3star_count bigint, blue_recorded_count bigint,
+             pink_3star_count bigint, pink_recorded_count bigint,
+             last_run_at timestamptz, updated_at timestamptz,
+             PRIMARY KEY (account_id, region, scenario_id, run_mode)
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('123456789', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let run_id = Uuid::new_v4();
+    let t1: crate::types::companion::TrainingRunTurnsIngestRequest =
+        serde_json::from_value(json!({
+            "run_id": run_id,
+            "scenario_id": 5,
+            "card_id": 100101,
+            "started_at": "2026-11-30T23:55:00Z",
+            "deck": [30028, 30061],
+            "summary_metrics": { "career_static": { "origin": "turn1" }, "fans": 1200 },
+            "turn": 1,
+            "payload": { "events": [] }
+        }))?;
+    let t1_resp = ingestTrainingRunTurns(&db, Some(&storage), None, user, None, t1).await?;
+    let prefix = t1_resp.r2_prefix.as_deref().unwrap().to_string();
+    let meta_path = format!("/runs/{prefix}/run.json.gz");
+
+    {
+        let raw = decompressBytes(files.lock().unwrap().get(&meta_path).unwrap())?;
+        let doc: Value = serde_json::from_slice(&raw)?;
+        assert_eq!(doc["summary_metrics"]["career_static"]["origin"], "turn1");
+        assert_eq!(doc["summary_metrics"]["fans"], 1200);
+        assert_eq!(doc["deck"], json!([30028, 30061]));
+    }
+
+    let t2: crate::types::companion::TrainingRunTurnsIngestRequest =
+        serde_json::from_value(json!({
+            "run_id": run_id,
+            "scenario_id": 5,
+            "final_stats": { "speed": 420 },
+            "turn": 2,
+            "payload": { "events": [] }
+        }))?;
+    ingestTrainingRunTurns(&db, Some(&storage), None, user, None, t2).await?;
+    {
+        let raw = decompressBytes(files.lock().unwrap().get(&meta_path).unwrap())?;
+        let doc: Value = serde_json::from_slice(&raw)?;
+        assert_eq!(doc["summary_metrics"]["career_static"]["origin"], "turn1");
+        assert_eq!(doc["deck"], json!([30028, 30061]));
+        assert_eq!(doc["final_stats"]["speed"], 420);
+    }
+
+    let in_progress_run: TrainingRunIngestRequest = serde_json::from_value(json!({
+        "run_id": run_id,
+        "scenario_id": 5,
+        "run_mode": "manual",
+        "status": "in_progress",
+        "parents": [{ "card_id": 100201, "blue_stars": 3 }],
+        "summary_metrics": { "fans": 5500 }
+    }))?;
+    ingestTrainingRun(&db, Some(&storage), None, user, None, in_progress_run).await?;
+    {
+        let raw = decompressBytes(files.lock().unwrap().get(&meta_path).unwrap())?;
+        let doc: Value = serde_json::from_slice(&raw)?;
+        assert_eq!(
+            doc["parents"],
+            json!([{ "card_id": 100201, "blue_stars": 3 }])
+        );
+        assert_eq!(doc["summary_metrics"]["career_static"]["origin"], "turn1");
+        assert_eq!(doc["summary_metrics"]["fans"], 5500);
+    }
+
+    let finish: TrainingRunIngestRequest = serde_json::from_value(json!({
+        "run_id": run_id,
+        "scenario_id": 5,
+        "run_mode": "manual",
+        "status": "completed",
+        "completed_at": "2026-12-01T00:10:00Z",
+        "final_stats": { "speed": 1400, "stamina": 900, "power": 1100, "guts": 600, "wit": 1000 },
+        "summary_metrics": { "fans": 120000, "races_run": 12, "unspent_sp": 80 }
+    }))?;
+    ingestTrainingRun(&db, Some(&storage), None, user, None, finish).await?;
+
+    sqlx::query(
+        "UPDATE career_checks SET pack_due = date_trunc('second', NOW()) WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .execute(&db)
+    .await?;
+    let work_dir = WorkDir::disabled();
+    let claimed = claimDueBatch(&db, 10).await?;
+    assert_eq!(claimed.len(), 1);
+    packOne(&db, &storage, &work_dir, &claimed[0], Duration::ZERO).await?;
+
+    let zst_path = format!("/runs/{prefix}/log.json.zst");
+    let packed = files.lock().unwrap().get(&zst_path).unwrap().clone();
+    let log_doc: Value = serde_json::from_slice(&decompressBytes(&packed)?)?;
+    assert_eq!(log_doc["turn_count"], 2);
+    assert_eq!(
+        log_doc["run"]["parents"],
+        json!([{ "card_id": 100201, "blue_stars": 3 }])
+    );
+    assert_eq!(
+        log_doc["run"]["summary_metrics"]["career_static"]["origin"],
+        "turn1"
+    );
+    assert_eq!(log_doc["run"]["summary_metrics"]["fans"], 120000);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn completedCareerOnConflictPreservesStatsDeckExtraFileMonthAndRollup() -> anyhow::Result<()>
+{
+    let (db, (storage, _)) = (openDb().await?, openRealStorage().await?);
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE trainer_run_region_rollup (
+             account_id varchar, region varchar, scenario_id int, run_mode varchar,
+             run_count bigint, best_rank_score bigint, rank_score_sum bigint,
+             total_sparks_3star bigint, luck_score_sum double precision, luck_score_count bigint,
+             blue_3star_count bigint, blue_recorded_count bigint,
+             pink_3star_count bigint, pink_recorded_count bigint,
+             last_run_at timestamptz, updated_at timestamptz,
+             PRIMARY KEY (account_id, region, scenario_id, run_mode)
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('123456789', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let run_id = Uuid::new_v4();
+    let mut t1: crate::types::companion::TrainingRunTurnsIngestRequest =
+        serde_json::from_value(json!({
+            "run_id": run_id,
+            "scenario_id": 5,
+            "card_id": 100101,
+            "started_at": "2026-11-30T23:55:00Z",
+            "final_stats": { "speed": 150, "wiz": 120 },
+            "deck": [30028, 30061],
+            "turn": 1,
+            "payload": { "events": [] }
+        }))?;
+    t1.is_signed = true;
+    ingestTrainingRunTurns(&db, Some(&storage), None, user, None, t1).await?;
+
+    let mut finish: TrainingRunIngestRequest = serde_json::from_value(json!({
+        "run_id": run_id,
+        "scenario_id": 5,
+        "card_id": 100101,
+        "run_mode": "manual",
+        "status": "completed",
+        "started_at": "2026-12-01T00:05:00Z",
+        "completed_at": "2026-12-01T00:10:00Z",
+        "rank_score": 22000,
+        "final_stats": { "speed": 1400, "stamina": 900, "power": 1100, "guts": 600, "wit": 1000 },
+        "deck": [30028, 30061],
+        "sparks": { "blue_stat": "speed", "blue_stars": 3, "white_3star_count": 2 },
+        "summary_metrics": { "fans": 150000, "races_run": 14, "unspent_sp": 95 }
+    }))?;
+    finish.is_signed = true;
+    ingestTrainingRun(&db, Some(&storage), None, user, None, finish).await?;
+
+    let mut late_turn: crate::types::companion::TrainingRunTurnsIngestRequest =
+        serde_json::from_value(json!({
+            "run_id": run_id,
+            "scenario_id": 5,
+            "final_stats": { "speed": 200, "stamina": 200, "power": 200, "guts": 200, "wit": 200 },
+            "deck": [30999],
+            "summary_metrics": { "fans": 500, "races_run": 1, "unspent_sp": 10 },
+            "turn": 2,
+            "payload": { "events": [] }
+        }))?;
+    late_turn.is_signed = false;
+    ingestTrainingRunTurns(&db, Some(&storage), None, user, None, late_turn).await?;
+
+    let late_abandoned: TrainingRunIngestRequest = serde_json::from_value(json!({
+        "run_id": run_id,
+        "scenario_id": 5,
+        "run_mode": "manual",
+        "status": "abandoned",
+        "final_stats": { "speed": 50 },
+        "summary_metrics": { "fans": 1 }
+    }))?;
+    ingestTrainingRun(&db, Some(&storage), None, user, None, late_abandoned).await?;
+
+    let row: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+             'status', c.status,
+             'speed', c.speed,
+             'wit', c.wit,
+             'deck_card_ids', c.deck_card_ids,
+             'fans', c.fans,
+             'races_run', c.races_run,
+             'unspent_sp', c.unspent_sp,
+             'extra', c.extra,
+             'file_month', to_char(c.file_month, 'YYYY-MM-DD'),
+             'started_at', to_char(c.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+             'signed', c.signed,
+             'turn_count', c.turn_count,
+             'rollup_counted', cc.rollup_counted,
+             'has_pack_due', cc.pack_due IS NOT NULL
+         ) FROM careers c JOIN career_checks cc ON cc.run_id = c.run_id WHERE c.run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&db)
+    .await?;
+
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["speed"], 1400);
+    assert_eq!(row["wit"], 1000);
+    assert_eq!(row["deck_card_ids"], json!([30028, 30061]));
+    assert_eq!(row["fans"], 150000);
+    assert_eq!(row["races_run"], 14);
+    assert_eq!(row["unspent_sp"], 95);
+    assert_eq!(
+        row["extra"],
+        json!({
+            "sparks": { "blue_stat": "speed", "blue_stars": 3, "white_3star_count": 2 }
+        })
+    );
+    assert_eq!(row["file_month"], "2026-11-01");
+    assert_eq!(row["started_at"], "2026-11-30T23:55:00Z");
+    assert_eq!(row["signed"], false);
+    assert_eq!(row["turn_count"], 2);
+    assert_eq!(row["rollup_counted"], true);
+    assert_eq!(row["has_pack_due"], true);
+
+    let rollup_count: i64 = sqlx::query_scalar("SELECT run_count FROM trainer_run_region_rollup")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(rollup_count, 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn syncVeteransUpdatesCareersAndCmResultReadsRaces() -> anyhow::Result<()> {
+    let db = openDb().await?;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE veteran_characters (
+             account_id varchar, trained_chara_id bigint, card_id int, scenario_id int,
+             rank_score bigint, talent_level int,
+             skill_array jsonb NOT NULL DEFAULT '[]'::jsonb,
+             support_card_list jsonb NOT NULL DEFAULT '[]'::jsonb
+         );
+         CREATE TEMP TABLE trainer_cm_results (
+             account_id varchar NOT NULL, cm_id int NOT NULL, round_no smallint NOT NULL,
+             region varchar, league varchar NOT NULL, group_id varchar,
+             wins smallint NOT NULL, losses smallint NOT NULL, final_rank smallint,
+             team_json jsonb NOT NULL, recorded_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
+             PRIMARY KEY (account_id, cm_id, round_no)
+         );
+         CREATE TEMP TABLE trainer_cm_chara_stats (
+             account_id varchar, cm_id int, trained_chara_id bigint, card_id int, win_count int
+         );
+         CREATE TEMP TABLE trainer_cm_event_summary (
+             account_id varchar NOT NULL, cm_id int NOT NULL, region varchar, league varchar NOT NULL,
+             rounds_count smallint NOT NULL, max_round_no smallint NOT NULL,
+             total_wins int NOT NULL, total_losses int NOT NULL, final_rank smallint,
+             final_played boolean NOT NULL, full_entry boolean NOT NULL,
+             has_non_negative_rounds boolean NOT NULL, top_card_ids int[] NOT NULL,
+             updated_at timestamptz NOT NULL,
+             PRIMARY KEY (account_id, cm_id)
+         );",
+    )
+    .execute(&db)
+    .await?;
+
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('123456789', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let run_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO careers (
+             run_id, account_id, region, run_mode, status, scenario_id, card_id,
+             trained_chara_id, created_at, updated_at, has_turn_log, turn_count,
+             rank_score, deck_card_ids, signed, bot_verification, file_format, file_month,
+             visibility, share_scope, redact_trainer, auto_shared, sharing_decided
+         ) VALUES (
+             $1, '123456789', 'global', 'independent', 'completed', 5, 100101,
+             777, NOW(), NOW(), FALSE, 0,
+             21000, '{30028, 30061}', TRUE, 'unseen', 1, $2,
+             'private', 'summary_only', FALSE, FALSE, FALSE
+         )",
+    )
+    .bind(run_id)
+    .bind(NaiveDate::from_ymd_opt(2026, 12, 1))
+    .execute(&db)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO veteran_characters (
+             account_id, trained_chara_id, card_id, scenario_id, rank_score,
+             talent_level, skill_array, support_card_list
+         ) VALUES (
+             '123456789', 777, 100101, 5, 21000, 5,
+             '[{\"skill_id\": 200101, \"level\": 1}]'::jsonb,
+             '[{\"support_card_id\": 30028, \"limit_break_count\": 4}, {\"support_card_id\": 30061, \"limit_break_count\": 2}]'::jsonb
+         )",
+    )
+    .execute(&db)
+    .await?;
+
+    let mut tx = db.begin().await?;
+    syncTrainingRunsFromVeterans(&mut tx, "123456789", &[777]).await?;
+    tx.commit().await?;
+
+    let (talent, skills, lbs): (Option<i16>, Option<Vec<i32>>, Option<Vec<i16>>) = sqlx::query_as(
+        "SELECT talent_level, final_skill_ids, deck_limit_breaks FROM careers WHERE run_id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(talent, Some(5));
+    assert_eq!(skills, Some(vec![200101]));
+    assert_eq!(lbs, Some(vec![4, 2]));
+
+    for won in [true, true, false] {
+        sqlx::query(
+            "INSERT INTO races (
+                 replay_id, account_id, race_kind, cm_id, round_no,
+                 recorded_at, created_at, updated_at, has_overview, overview_due, won,
+                 sim_status, signed, race_confirmed,
+                 visibility, redact_trainer, auto_shared, sharing_decided
+             ) VALUES (
+                 $1, '123456789', 'cm', 24, 1,
+                 NOW(), NOW(), NOW(), TRUE, '-infinity'::timestamptz, $2,
+                 'verified', TRUE, FALSE,
+                 'private', FALSE, FALSE, FALSE
+             )",
+        )
+        .bind(Uuid::new_v4())
+        .bind(won)
+        .execute(&db)
+        .await?;
+    }
+
+    let cm_req: CmResultIngestRequest = serde_json::from_value(json!({
+        "cm_id": 24,
+        "round_no": 1,
+        "league": "graded",
+        "wins": 0,
+        "losses": 0,
+        "is_partial": true
+    }))?;
+    ingestCmResult(&db, user, Some("123456789"), cm_req).await?;
+
+    let (wins, losses): (i16, i16) = sqlx::query_as(
+        "SELECT wins, losses FROM trainer_cm_results \
+         WHERE account_id = '123456789' AND cm_id = 24 AND round_no = 1",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!((wins, losses), (2, 1));
     Ok(())
 }

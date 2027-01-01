@@ -68,7 +68,7 @@ async fn compare(
 
     let names: Vec<&str> = findings.iter().map(|finding| finding.name()).collect();
     sqlx::query(
-        "UPDATE race_replays SET race_room = $2, race_print = $3, race_findings = $4 \
+        "UPDATE races SET race_room = $2, race_print = $3, race_findings = $4 \
          WHERE replay_id = $1",
     )
     .bind(replay_id)
@@ -87,7 +87,7 @@ async fn compare(
         r#"
         WITH room AS (
             SELECT replay_id, account_id, race_print, race_confirmed
-            FROM race_replays
+            FROM races
             WHERE race_room = $1 AND NOT race_findings && ARRAY['not_in_race', 'runner_differs']
             ORDER BY replay_id
             FOR UPDATE
@@ -102,11 +102,11 @@ async fn compare(
                        WHERE other.race_print <> room.race_print) AS differs
             FROM room
         )
-        UPDATE race_replays
+        UPDATE races
         SET race_confirmed = judged.confirmed,
             race_findings = CASE WHEN judged.confirmed THEN '{}' ELSE ARRAY['room_differs'] END
         FROM judged
-        WHERE race_replays.replay_id = judged.replay_id AND (judged.confirmed OR judged.differs)
+        WHERE races.replay_id = judged.replay_id AND (judged.confirmed OR judged.differs)
         "#,
     )
     .bind(room)
