@@ -843,10 +843,116 @@ fn resolveRunDoc(
         "completed_at": log.completed_at,
     });
 
-    match latest_run_doc {
-        None => fallback,
-        Some(doc) => mergeRunDoc(Some(fallback), doc),
+    let Some(doc) = latest_run_doc else {
+        return fallback;
+    };
+    let Some(mut resolved) = doc.as_object().cloned() else {
+        return fallback;
+    };
+    let Some(fallback_obj) = fallback.as_object() else {
+        return Value::Object(resolved);
+    };
+
+    let db_completed = log.status == "completed";
+
+    for key in [
+        "v",
+        "run_id",
+        "account_id",
+        "region",
+        "scenario_id",
+        "run_mode",
+    ] {
+        if resolved.get(key).is_none_or(Value::is_null) {
+            if let Some(val) = fallback_obj.get(key) {
+                resolved.insert(key.into(), val.clone());
+            }
+        }
     }
+
+    let doc_status = resolved.get("status").and_then(Value::as_str);
+    if db_completed
+        || doc_status.is_none()
+        || (log.status == "abandoned" && doc_status == Some("in_progress"))
+    {
+        resolved.insert("status".into(), Value::from(log.status.as_str()));
+    }
+
+    let existing_turn_count = resolved
+        .get("turn_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    if resolved.get("turn_count").is_none_or(Value::is_null) || turn_count > existing_turn_count {
+        resolved.insert("turn_count".into(), Value::from(turn_count));
+    }
+
+    for key in [
+        "card_id",
+        "trained_chara_id",
+        "last_turn",
+        "rank_score",
+        "luck_score",
+        "started_at",
+        "completed_at",
+    ] {
+        if let Some(db_val) = fallback_obj.get(key).filter(|v| !v.is_null()) {
+            let doc_missing = resolved.get(key).is_none_or(Value::is_null);
+            if doc_missing || (db_completed && key != "started_at") {
+                resolved.insert(key.into(), db_val.clone());
+            }
+        }
+    }
+
+    let has_non_empty_value = |v: &Value| match v {
+        Value::Null => false,
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    };
+
+    for key in ["final_stats", "deck", "sparks"] {
+        if let Some(db_val) = fallback_obj.get(key).filter(|v| has_non_empty_value(v)) {
+            let doc_empty = resolved.get(key).is_none_or(|v| !has_non_empty_value(v));
+            if doc_empty || db_completed {
+                resolved.insert(key.into(), db_val.clone());
+            }
+        } else if !resolved.contains_key(key) {
+            if let Some(db_val) = fallback_obj.get(key) {
+                resolved.insert(key.into(), db_val.clone());
+            }
+        }
+    }
+
+    if resolved.get("parents").is_none_or(Value::is_null) {
+        resolved.insert("parents".into(), Value::Array(Vec::new()));
+    }
+
+    let db_metrics = fallback_obj
+        .get("summary_metrics")
+        .and_then(Value::as_object);
+    match (
+        resolved
+            .get("summary_metrics")
+            .and_then(Value::as_object)
+            .cloned(),
+        db_metrics,
+    ) {
+        (Some(mut doc_metrics), Some(db_map)) => {
+            for (k, v) in db_map {
+                let doc_missing = doc_metrics.get(k).is_none_or(Value::is_null);
+                if doc_missing || db_completed {
+                    doc_metrics.insert(k.clone(), v.clone());
+                }
+            }
+            resolved.insert("summary_metrics".into(), Value::Object(doc_metrics));
+        }
+        (None, Some(db_map)) => {
+            resolved.insert("summary_metrics".into(), Value::Object(db_map.clone()));
+        }
+        _ => {}
+    }
+
+    Value::Object(resolved)
 }
 
 pub fn resolveFileMonthDate(log: &ClaimedCareerLog) -> NaiveDate {
@@ -1257,6 +1363,58 @@ mod tests {
         assert_eq!(resolved["summary_metrics"]["fans"], 100000);
         assert_eq!(resolved["final_stats"], json!({"speed": 1400}));
         assert_eq!(resolved["deck"], json!([30028]));
+    }
+
+    #[test]
+    fn completedResolveRunDocPreservesParentsAndMetricsFromInProgressAndStatuslessDocs() {
+        let log = sampleLog();
+
+        let from_in_progress = resolveRunDoc(
+            &log,
+            Some(json!({
+                "v": 2,
+                "status": "in_progress",
+                "parents": [{"card_id": 100201, "blue_stars": 3}],
+                "final_stats": {"speed": 200},
+                "summary_metrics": {
+                    "career_static": {"origin": "turn1"},
+                    "fans": 500
+                },
+                "custom_note": "keep_me"
+            })),
+            2,
+        );
+        assert_eq!(from_in_progress["status"], "completed");
+        assert_eq!(from_in_progress["final_stats"], json!({"speed": 1400}));
+        assert_eq!(from_in_progress["deck"], json!([30028]));
+        assert_eq!(
+            from_in_progress["parents"],
+            json!([{"card_id": 100201, "blue_stars": 3}])
+        );
+        assert_eq!(
+            from_in_progress["summary_metrics"]["career_static"]["origin"],
+            "turn1"
+        );
+        assert_eq!(from_in_progress["summary_metrics"]["fans"], 100000);
+        assert_eq!(from_in_progress["custom_note"], "keep_me");
+
+        let from_statusless = resolveRunDoc(
+            &log,
+            Some(json!({
+                "share_note": "from_share",
+                "parents": [{"card_id": 100301}],
+                "summary_metrics": {"career_static": {"from": "share"}}
+            })),
+            2,
+        );
+        assert_eq!(from_statusless["status"], "completed");
+        assert_eq!(from_statusless["share_note"], "from_share");
+        assert_eq!(from_statusless["parents"], json!([{"card_id": 100301}]));
+        assert_eq!(
+            from_statusless["summary_metrics"]["career_static"]["from"],
+            "share"
+        );
+        assert_eq!(from_statusless["summary_metrics"]["fans"], 100000);
     }
 
     #[test]

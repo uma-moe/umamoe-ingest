@@ -522,14 +522,30 @@ pub(crate) fn mergeRunDoc(
     serde_json::Value::Object(next)
 }
 
-async fn fetchR2RunDoc(client: &R2Client, key: &str) -> Option<serde_json::Value> {
-    let packed = client.getObject(client.runsBucket(), key).await.ok()??;
-    let raw = decompressBytes(&packed).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    if let Some(run_obj) = val.get("run").filter(|v| v.is_object()) {
-        return Some(run_obj.clone());
+async fn fetchR2RunDoc(client: &R2Client, key: &str) -> Result<Option<serde_json::Value>> {
+    let Some(packed) = client
+        .getObject(client.runsBucket(), key)
+        .await
+        .map_err(|e| {
+            tracing::error!("R2 getObject failed for {key}: {e:?}");
+            AppError::ServiceUnavailable(format!("R2 read failed: {e}"))
+        })?
+    else {
+        return Ok(None);
+    };
+    if packed.is_empty() {
+        return Ok(None);
     }
-    val.is_object().then_some(val)
+    let Ok(raw) = decompressBytes(&packed) else {
+        return Ok(None);
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    if let Some(run_obj) = val.get("run").filter(|v| v.is_object()) {
+        return Ok(Some(run_obj.clone()));
+    }
+    Ok(val.is_object().then_some(val))
 }
 
 pub(crate) fn extractDeckCardIds(deck: &serde_json::Value) -> Vec<i32> {
@@ -2502,7 +2518,7 @@ pub async fn ingestTrainingRunTurns(
     let has_deck = req
         .deck
         .as_ref()
-        .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+        .is_some_and(|v| !v.is_null() && *v != serde_json::json!([]));
     let has_summary_metrics = req
         .summary_metrics
         .as_ref()
@@ -2633,6 +2649,17 @@ pub async fn ingestTrainingRunTurns(
                 "R2 storage is not configured for manual run turns".into(),
             )
         })?;
+        let existing_doc = if has_run_doc_fields && !is_finished && !is_new_row {
+            match fetchR2RunDoc(client, &runMetaKey(&prefix)).await? {
+                Some(doc) => Some(doc),
+                None if existing.as_ref().is_some_and(|e| e.file_format == 1) => {
+                    fetchR2RunDoc(client, &runLogZstKey(&prefix)).await?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         for (turn, turn_doc) in &turn_docs {
             let key = runTurnKey(&turns_prefix, *turn);
             match uploadGzipJson(client, &key, turn_doc).await {
@@ -2650,11 +2677,6 @@ pub async fn ingestTrainingRunTurns(
         }
         if has_run_doc_fields && !is_finished {
             let meta_key = runMetaKey(&prefix);
-            let existing_doc = if !is_new_row {
-                fetchR2RunDoc(client, &meta_key).await
-            } else {
-                None
-            };
             let run_doc = mergeRunDoc(
                 existing_doc,
                 serde_json::json!({
@@ -2835,7 +2857,7 @@ pub async fn ingestTrainingRunTurns(
                         cardinality(careers.deck_card_ids) > 0
                         OR (careers.extra IS NOT NULL AND careers.extra ? 'deck')
                     ) THEN careers.deck_card_ids
-                    WHEN cardinality(EXCLUDED.deck_card_ids) > 0 THEN EXCLUDED.deck_card_ids
+                    WHEN $24 THEN EXCLUDED.deck_card_ids
                     ELSE careers.deck_card_ids
                 END,
                 deck_limit_breaks = CASE
@@ -3212,6 +3234,18 @@ pub async fn ingestTrainingRun(
                     )
                 })?;
 
+                let existing_doc = if !is_new_row {
+                    match fetchR2RunDoc(client, &meta_key).await? {
+                        Some(doc) => Some(doc),
+                        None if existing.as_ref().is_some_and(|e| e.file_format == 1) => {
+                            fetchR2RunDoc(client, &runLogZstKey(&prefix)).await?
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
                 for (turn, turn_doc) in &turn_docs {
                     let key = runTurnKey(&turns_prefix, *turn);
                     let is_preexisting = prev_saved_turns.contains(&(*turn as i16));
@@ -3231,11 +3265,6 @@ pub async fn ingestTrainingRun(
                     }
                 }
 
-                let existing_doc = if !is_new_row {
-                    fetchR2RunDoc(client, &meta_key).await
-                } else {
-                    None
-                };
                 let merged_meta_doc = mergeRunDoc(existing_doc, meta_doc);
                 let meta_size = match uploadGzipJson(client, &meta_key, &merged_meta_doc).await {
                     Ok(size) => size,
@@ -3295,7 +3324,7 @@ pub async fn ingestTrainingRun(
                     "completed_at": completed_at,
                 });
                 let existing_doc = if existing.as_ref().is_some_and(|e| e.file_format == 1) {
-                    fetchR2RunDoc(client, &log_zst_key).await
+                    fetchR2RunDoc(client, &log_zst_key).await?
                 } else {
                     None
                 };
@@ -3339,7 +3368,7 @@ pub async fn ingestTrainingRun(
     let metrics = extractSummaryMetricsColumns(&req.summary_metrics);
     let extra = buildCareerExtra(extra_final_stats, extra_deck, extra_sparks);
     let has_final_stats = !req.final_stats.is_null() && req.final_stats != serde_json::json!({});
-    let has_deck = req.deck.as_array().is_some_and(|a| !a.is_empty());
+    let has_deck = !req.deck.is_null() && req.deck != serde_json::json!([]);
     let has_sparks = !req.sparks.is_null() && req.sparks != serde_json::json!({});
     let has_summary_metrics =
         !req.summary_metrics.is_null() && req.summary_metrics != serde_json::json!({});
@@ -3518,7 +3547,7 @@ pub async fn ingestTrainingRun(
                 guts = CASE WHEN $42 THEN EXCLUDED.guts ELSE careers.guts END,
                 wit = CASE WHEN $42 THEN EXCLUDED.wit ELSE careers.wit END,
                 deck_card_ids = CASE
-                    WHEN cardinality(EXCLUDED.deck_card_ids) > 0 THEN EXCLUDED.deck_card_ids
+                    WHEN $43 THEN EXCLUDED.deck_card_ids
                     ELSE careers.deck_card_ids
                 END,
                 deck_limit_breaks = COALESCE(EXCLUDED.deck_limit_breaks, careers.deck_limit_breaks),

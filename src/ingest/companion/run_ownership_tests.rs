@@ -2017,3 +2017,129 @@ async fn syncVeteransUpdatesCareersAndCmResultReadsRaces() -> anyhow::Result<()>
     assert_eq!((wins, losses), (2, 1));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn transientR2GetErrorAbortsWithoutOverwritingRunJsonGz() -> anyhow::Result<()> {
+    use axum::{body::Bytes, extract::State, http::StatusCode, response::IntoResponse};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let db = openDb().await?;
+    let files = Arc::new(Files::default());
+    let fail_meta_get = Arc::new(AtomicBool::new(false));
+    let state = (Arc::clone(&files), Arc::clone(&fail_meta_get));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let app = axum::Router::new()
+        .fallback(
+            |State((files, fail_meta_get)): State<(Arc<Files>, Arc<AtomicBool>)>,
+             method: axum::http::Method,
+             uri: axum::http::Uri,
+             body: Bytes| async move {
+                let key = uri.path().to_string();
+                match method.as_str() {
+                    "PUT" => {
+                        files.lock().unwrap().insert(key, body.to_vec());
+                        StatusCode::OK.into_response()
+                    }
+                    "DELETE" => {
+                        files.lock().unwrap().remove(&key);
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    _ => {
+                        if fail_meta_get.load(Ordering::SeqCst) && key.ends_with("/run.json.gz") {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        files.lock().unwrap().get(&key).cloned().map_or(
+                            StatusCode::NOT_FOUND.into_response(),
+                            IntoResponse::into_response,
+                        )
+                    }
+                }
+            },
+        )
+        .with_state(state);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let storage = R2Client::forTests(R2Config {
+        endpoint: format!("http://{host}"),
+        host,
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        runs_bucket: "runs".into(),
+        replays_bucket: "replays".into(),
+        shares_bucket: "shares".into(),
+        crashes_bucket: "crashes".into(),
+    });
+
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO linked_accounts VALUES ('123456789', $1, 'verified')")
+        .bind(user)
+        .execute(&db)
+        .await?;
+
+    let run_id = Uuid::new_v4();
+    let t1: crate::types::companion::TrainingRunTurnsIngestRequest =
+        serde_json::from_value(json!({
+            "run_id": run_id,
+            "scenario_id": 5,
+            "summary_metrics": { "career_static": { "origin": "turn1" }, "fans": 1200 },
+            "turn": 1,
+            "payload": { "events": [] }
+        }))?;
+    let resp1 = ingestTrainingRunTurns(&db, Some(&storage), None, user, None, t1).await?;
+    let meta_path = format!("/runs/{}/run.json.gz", resp1.r2_prefix.as_deref().unwrap());
+
+    let in_progress: TrainingRunIngestRequest = serde_json::from_value(json!({
+        "run_id": run_id,
+        "scenario_id": 5,
+        "run_mode": "manual",
+        "status": "in_progress",
+        "parents": [{ "card_id": 100201 }]
+    }))?;
+    ingestTrainingRun(&db, Some(&storage), None, user, None, in_progress).await?;
+    let original_bytes = files.lock().unwrap().get(&meta_path).unwrap().clone();
+
+    fail_meta_get.store(true, Ordering::SeqCst);
+
+    let t2: crate::types::companion::TrainingRunTurnsIngestRequest =
+        serde_json::from_value(json!({
+            "run_id": run_id,
+            "scenario_id": 5,
+            "final_stats": { "speed": 400 },
+            "turn": 2,
+            "payload": { "events": [] }
+        }))?;
+    let turn_err = ingestTrainingRunTurns(&db, Some(&storage), None, user, None, t2)
+        .await
+        .unwrap_err();
+    assert!(turn_err.to_string().contains("R2 read failed"));
+    assert_eq!(
+        files.lock().unwrap().get(&meta_path).unwrap(),
+        &original_bytes
+    );
+
+    let finish: TrainingRunIngestRequest = serde_json::from_value(json!({
+        "run_id": run_id,
+        "scenario_id": 5,
+        "run_mode": "manual",
+        "status": "completed",
+        "summary_metrics": { "fans": 9000 }
+    }))?;
+    let run_err = ingestTrainingRun(&db, Some(&storage), None, user, None, finish)
+        .await
+        .unwrap_err();
+    assert!(run_err.to_string().contains("R2 read failed"));
+    assert_eq!(
+        files.lock().unwrap().get(&meta_path).unwrap(),
+        &original_bytes
+    );
+
+    let raw = decompressBytes(&original_bytes)?;
+    let doc: Value = serde_json::from_slice(&raw)?;
+    assert_eq!(doc["parents"], json!([{ "card_id": 100201 }]));
+    assert_eq!(doc["summary_metrics"]["career_static"]["origin"], "turn1");
+    Ok(())
+}
