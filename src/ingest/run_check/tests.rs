@@ -688,10 +688,14 @@ async fn aCopiedLogIsFound() -> anyhow::Result<()> {
         .connect_with(connection)
         .await?;
     sqlx::raw_sql(
-        "CREATE TEMPORARY TABLE training_runs ( \
+        "CREATE TEMPORARY TABLE careers ( \
              run_id UUID PRIMARY KEY, account_id TEXT NOT NULL, \
              created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), \
-             log_check JSONB, log_verdict TEXT, log_findings TEXT[], log_prints INT[])",
+             log_verdict TEXT, log_findings TEXT[]); \
+         CREATE TEMPORARY TABLE career_checks ( \
+             run_id UUID PRIMARY KEY, \
+             rollup_counted BOOLEAN NOT NULL DEFAULT FALSE, \
+             log_check JSONB, log_prints INT[])",
     )
     .execute(&db)
     .await?;
@@ -700,9 +704,13 @@ async fn aCopiedLogIsFound() -> anyhow::Result<()> {
         let db = db.clone();
         async move {
             let run_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO training_runs (run_id, account_id) VALUES ($1, $2)")
+            sqlx::query("INSERT INTO careers (run_id, account_id) VALUES ($1, $2)")
                 .bind(run_id)
                 .bind(account)
+                .execute(&db)
+                .await?;
+            sqlx::query("INSERT INTO career_checks (run_id) VALUES ($1)")
+                .bind(run_id)
                 .execute(&db)
                 .await?;
             for entry in &career.turns {
@@ -722,7 +730,7 @@ async fn aCopiedLogIsFound() -> anyhow::Result<()> {
         let db = db.clone();
         async move {
             sqlx::query_as::<_, (String, Vec<String>)>(
-                "SELECT log_verdict, log_findings FROM training_runs WHERE run_id = $1",
+                "SELECT log_verdict, log_findings FROM careers WHERE run_id = $1",
             )
             .bind(run_id)
             .fetch_one(&db)

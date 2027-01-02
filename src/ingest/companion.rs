@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -9,7 +9,7 @@ use crate::ingest::{
     run_check::{self, RunResult},
     AppError, Result,
 };
-use crate::r2::{gzipBytes, zstdBytes as r2ZstdBytes, R2Client};
+use crate::r2::{decompressBytes, gzipBytes, zstdBytes as r2ZstdBytes, R2Client};
 use crate::types::run_log::{ARCHIVE_ZSTD_LEVEL, ZSTD_CONTENT_TYPE};
 use crate::types::workdir::{REPLAY_ZSTD_CONTENT_TYPE, SETUP_FORMAT_ZSTD, WORK_DIR_ZSTD_LEVEL};
 use crate::workdir::{zstdBytes, WorkDir};
@@ -17,7 +17,8 @@ use crate::types::companion::{
     AchievementsIngestRequest, CmCharaStatsIngestRequest, CmResultIngestRequest,
     CompanionIngestResponse, CompanionSyncPrefs, EventRecordIngestRequest, GachaPullsIngestRequest,
     HeartbeatResponse, InventorySource, LohRankingsIngestRequest, LohResultIngestRequest,
-    NormalizedFinalStats, ProfileIngestRequest, RaceReplayIngestRequest, RunMode, RunRollupDelta,
+    NormalizedCareerSparks, NormalizedFinalStats, NormalizedRaceSummary, NormalizedSummaryMetrics,
+    ProfileIngestRequest, RaceReplayIngestRequest, RunMode, RunRollupDelta,
     SupportRosterIngestRequest, SyncCategory, TraineeHintInput, TraineesIngestRequest,
     TrainingRunIngestRequest, TrainingRunTurnsIngestRequest, TrainingTurnInput,
     TtCutoffIngestRequest, MAX_ACHIEVEMENTS_BATCH, MAX_ACHIEVEMENT_META_BYTES,
@@ -66,6 +67,486 @@ const COMPLETIONIST_TITLES_CTE: &str = r#"
             (114005, 1143), (114105, 1130), (114205, 1118), (114305, 1112), (114405, 1136)
     )
 "#;
+
+pub(crate) fn firstOfMonthUtc(ts: DateTime<Utc>) -> NaiveDate {
+    NaiveDate::from_ymd_opt(ts.year(), ts.month(), 1).expect("valid UTC year/month")
+}
+
+fn exactJsonI16(value: &serde_json::Value) -> Option<i16> {
+    value.as_i64().and_then(|v| i16::try_from(v).ok())
+}
+
+fn exactJsonI32(value: &serde_json::Value) -> Option<i32> {
+    value.as_i64().and_then(|v| i32::try_from(v).ok())
+}
+
+fn exactJsonI64(value: &serde_json::Value) -> Option<i64> {
+    value.as_i64()
+}
+
+pub(crate) fn rebuildFinalStats(
+    speed: Option<i16>,
+    stamina: Option<i16>,
+    power: Option<i16>,
+    guts: Option<i16>,
+    wit: Option<i16>,
+    extra: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    if let Some(raw) = extra.and_then(|obj| obj.get("final_stats")) {
+        return raw.clone();
+    }
+    let mut map = serde_json::Map::new();
+    if let Some(v) = speed {
+        map.insert("speed".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = stamina {
+        map.insert("stamina".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = power {
+        map.insert("power".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = guts {
+        map.insert("guts".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = wit {
+        map.insert("wit".into(), serde_json::Value::from(v));
+    }
+    serde_json::Value::Object(map)
+}
+
+pub(crate) fn rebuildDeck(
+    deck_card_ids: &[i32],
+    extra: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    if let Some(raw) = extra.and_then(|obj| obj.get("deck")) {
+        return raw.clone();
+    }
+    serde_json::Value::Array(
+        deck_card_ids
+            .iter()
+            .copied()
+            .map(serde_json::Value::from)
+            .collect(),
+    )
+}
+
+pub(crate) fn rebuildSparks(
+    sparks: &NormalizedCareerSparks,
+    extra: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    if let Some(raw) = extra.and_then(|obj| obj.get("sparks")) {
+        return raw.clone();
+    }
+    let mut map = serde_json::Map::new();
+    if let Some(v) = sparks.blue_type.as_deref() {
+        map.insert("blue_stat".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = sparks.blue_stars {
+        map.insert("blue_stars".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = sparks.pink_type.as_deref() {
+        map.insert("pink_type".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = sparks.pink_stars {
+        map.insert("pink_stars".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = sparks.green_stars {
+        map.insert("green_stars".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = sparks.white_count {
+        map.insert("white_count".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = sparks.sparks_3star {
+        map.insert("total_3star_count".into(), serde_json::Value::from(v));
+    }
+    if let (Some(ids), Some(levels)) = (
+        sparks.factor_ids.as_deref(),
+        sparks.factor_levels.as_deref(),
+    ) {
+        let factors: Vec<serde_json::Value> = ids
+            .iter()
+            .zip(levels.iter())
+            .map(|(&fid, &lvl)| serde_json::json!({ "factor_id": fid, "level": lvl }))
+            .collect();
+        map.insert("factors".into(), serde_json::Value::Array(factors));
+    }
+    serde_json::Value::Object(map)
+}
+
+pub(crate) fn rebuildSummaryMetrics(
+    fans: Option<i64>,
+    races_run: Option<i16>,
+    unspent_sp: Option<i32>,
+    talent_level: Option<i16>,
+    deck_card_ids: &[i32],
+    deck_limit_breaks: Option<&[i16]>,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let Some(v) = fans {
+        map.insert("fans".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = races_run {
+        map.insert("races_run".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = unspent_sp {
+        map.insert("unspent_sp".into(), serde_json::Value::from(v));
+    }
+    if let Some(v) = talent_level.filter(|level| (1..=5).contains(level)) {
+        map.insert("talent_level".into(), serde_json::Value::from(v));
+    }
+    if let Some(lbs) = deck_limit_breaks.filter(|arr| !arr.is_empty()) {
+        let mut counts: HashMap<i32, usize> = HashMap::new();
+        for &cid in deck_card_ids.iter().take(6) {
+            if cid > 0 {
+                *counts.entry(cid).or_insert(0) += 1;
+            }
+        }
+        let levels: Vec<serde_json::Value> = deck_card_ids
+            .iter()
+            .zip(lbs.iter())
+            .take(6)
+            .filter(|&(&cid, &lb)| {
+                cid > 0 && (0..=4).contains(&lb) && counts.get(&cid).copied() == Some(1)
+            })
+            .map(|(&cid, &lb)| {
+                serde_json::json!({ "support_card_id": cid, "limit_break_count": lb })
+            })
+            .collect();
+        if !levels.is_empty() {
+            map.insert("deck_limit_breaks".into(), serde_json::Value::Array(levels));
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+pub(crate) fn extractCareerFinalStats(
+    final_stats: &serde_json::Value,
+) -> (NormalizedFinalStats, Option<serde_json::Value>) {
+    let stats = extractFinalStats(final_stats);
+    let rebuilt = rebuildFinalStats(
+        stats.speed,
+        stats.stamina,
+        stats.power,
+        stats.guts,
+        stats.wit,
+        None,
+    );
+    let extra = (*final_stats != rebuilt).then(|| final_stats.clone());
+    (stats, extra)
+}
+
+pub(crate) fn extractCareerDeck(deck: &serde_json::Value) -> (Vec<i32>, Option<serde_json::Value>) {
+    let mut ids = Vec::new();
+    if let Some(arr) = deck.as_array() {
+        ids.reserve(arr.len());
+        for slot in arr {
+            let candidate = match slot {
+                serde_json::Value::Number(_) => Some(slot),
+                serde_json::Value::Object(_) => slot
+                    .get("support_card_id")
+                    .or_else(|| slot.get("card_id"))
+                    .or_else(|| slot.get("id")),
+                _ => None,
+            };
+            if let Some(id) = candidate.and_then(exactJsonI32).filter(|&v| v > 0) {
+                ids.push(id);
+            }
+        }
+    }
+    let rebuilt =
+        serde_json::Value::Array(ids.iter().copied().map(serde_json::Value::from).collect());
+    let extra = (*deck != rebuilt).then(|| deck.clone());
+    (ids, extra)
+}
+
+pub(crate) fn extractCareerSparks(
+    sparks: &serde_json::Value,
+) -> (NormalizedCareerSparks, Option<serde_json::Value>) {
+    let Some(obj) = sparks.as_object() else {
+        return (NormalizedCareerSparks::default(), Some(sparks.clone()));
+    };
+
+    let (blue_stars, pink_stars) = extractSparkStars(sparks);
+    let blue_type = obj
+        .get("blue_stat")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| s.chars().count() <= 16)
+        .map(str::to_owned);
+    let pink_type = obj
+        .get("pink_type")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| s.chars().count() <= 16)
+        .map(str::to_owned);
+    let green_stars = obj.get("green_stars").and_then(exactJsonI16);
+    let white_count = obj.get("white_count").and_then(exactJsonI16);
+    let sparks_3star = obj.get("total_3star_count").and_then(exactJsonI16);
+
+    let (factor_ids, factor_levels) = match obj.get("factors").and_then(serde_json::Value::as_array)
+    {
+        Some(arr) => {
+            let mut fids = Vec::with_capacity(arr.len());
+            let mut lvls = Vec::with_capacity(arr.len());
+            for elem in arr {
+                if let Some(fobj) = elem.as_object() {
+                    if let (Some(fid), Some(lvl)) = (
+                        fobj.get("factor_id").and_then(exactJsonI32),
+                        fobj.get("level").and_then(exactJsonI16),
+                    ) {
+                        fids.push(fid);
+                        lvls.push(lvl);
+                    }
+                }
+            }
+            (Some(fids), Some(lvls))
+        }
+        None => (None, None),
+    };
+
+    let normalized = NormalizedCareerSparks {
+        blue_type,
+        blue_stars,
+        pink_type,
+        pink_stars,
+        green_stars,
+        white_count,
+        sparks_3star,
+        factor_ids,
+        factor_levels,
+    };
+    let rebuilt = rebuildSparks(&normalized, None);
+    let extra = (*sparks != rebuilt).then(|| sparks.clone());
+    (normalized, extra)
+}
+
+pub(crate) fn extractSummaryMetricsColumns(
+    summary_metrics: &serde_json::Value,
+) -> NormalizedSummaryMetrics {
+    let Some(obj) = summary_metrics.as_object() else {
+        return NormalizedSummaryMetrics::default();
+    };
+    let fans = obj.get("fans").and_then(exactJsonI64);
+    let races_run = obj
+        .get("races_run")
+        .and_then(exactJsonI16)
+        .or_else(|| obj.get("total_races").and_then(exactJsonI16));
+    let unspent_sp = obj
+        .get("unspent_sp")
+        .and_then(exactJsonI32)
+        .or_else(|| obj.get("skill_points").and_then(exactJsonI32));
+    NormalizedSummaryMetrics {
+        fans,
+        races_run,
+        unspent_sp,
+    }
+}
+
+pub(crate) fn buildCareerExtra(
+    final_stats: Option<serde_json::Value>,
+    deck: Option<serde_json::Value>,
+    sparks: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(v) = final_stats {
+        map.insert("final_stats".into(), v);
+    }
+    if let Some(v) = deck {
+        map.insert("deck".into(), v);
+    }
+    if let Some(v) = sparks {
+        map.insert("sparks".into(), v);
+    }
+    (!map.is_empty()).then_some(serde_json::Value::Object(map))
+}
+
+pub(crate) fn extractRaceSummary(
+    summary: &serde_json::Value,
+    cm_id: Option<i32>,
+    round_no: Option<i16>,
+    race_num: Option<i16>,
+    room_id: Option<i64>,
+    course_id: Option<i32>,
+    random_seed: Option<i32>,
+) -> NormalizedRaceSummary {
+    let Some(obj) = summary.as_object() else {
+        let extra = (!summary.is_null()).then(|| serde_json::json!({ "summary": summary }));
+        return NormalizedRaceSummary {
+            own_gates: None,
+            extra,
+        };
+    };
+
+    let own_gates = obj
+        .get("own_gates")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.iter().map(exactJsonI16).collect::<Option<Vec<i16>>>());
+
+    let mut summary_extra = serde_json::Map::new();
+    for (key, value) in obj {
+        let covered = (key == "own_gates" && own_gates.is_some())
+            || (key == "cm_id"
+                && cm_id.is_some_and(|exp| exactJsonI64(value) == Some(i64::from(exp))))
+            || (key == "round_no"
+                && round_no.is_some_and(|exp| exactJsonI64(value) == Some(i64::from(exp))))
+            || (key == "race_num"
+                && race_num.is_some_and(|exp| exactJsonI64(value) == Some(i64::from(exp))))
+            || (key == "room_id" && room_id.is_some_and(|exp| exactJsonI64(value) == Some(exp)))
+            || (key == "course_id"
+                && course_id.is_some_and(|exp| exactJsonI64(value) == Some(i64::from(exp))))
+            || (key == "random_seed"
+                && random_seed.is_some_and(|exp| exactJsonI64(value) == Some(i64::from(exp))));
+        if !covered {
+            summary_extra.insert(key.clone(), value.clone());
+        }
+    }
+
+    let mut summary_omit: Vec<&'static str> = Vec::new();
+    if cm_id.is_some() && !obj.contains_key("cm_id") {
+        summary_omit.push("cm_id");
+    }
+    if round_no.is_some() && !obj.contains_key("round_no") {
+        summary_omit.push("round_no");
+    }
+    if race_num.is_some() && !obj.contains_key("race_num") {
+        summary_omit.push("race_num");
+    }
+    if room_id.is_some() && !obj.contains_key("room_id") {
+        summary_omit.push("room_id");
+    }
+    if course_id.is_some() && !obj.contains_key("course_id") {
+        summary_omit.push("course_id");
+    }
+    if random_seed.is_some() && !obj.contains_key("random_seed") {
+        summary_omit.push("random_seed");
+    }
+
+    let mut extra_obj = serde_json::Map::new();
+    if !summary_extra.is_empty() {
+        extra_obj.insert("summary".into(), serde_json::Value::Object(summary_extra));
+    }
+    if !summary_omit.is_empty() {
+        extra_obj.insert("summary_omit".into(), serde_json::json!(summary_omit));
+    }
+
+    NormalizedRaceSummary {
+        own_gates,
+        extra: (!extra_obj.is_empty()).then_some(serde_json::Value::Object(extra_obj)),
+    }
+}
+
+pub(crate) fn mergeRunDoc(
+    existing: Option<serde_json::Value>,
+    incoming: serde_json::Value,
+) -> serde_json::Value {
+    let Some(prev_val) = existing else {
+        return incoming;
+    };
+    let (Some(prev), Some(mut next)) = (prev_val.as_object(), incoming.as_object().cloned()) else {
+        return incoming;
+    };
+
+    let prev_completed =
+        prev.get("status").and_then(serde_json::Value::as_str) == Some("completed");
+    let next_completed =
+        next.get("status").and_then(serde_json::Value::as_str) == Some("completed");
+    if prev_completed && !next_completed {
+        return prev_val;
+    }
+
+    if let Some(prev_started) = prev.get("started_at").filter(|v| !v.is_null()) {
+        next.insert("started_at".into(), prev_started.clone());
+    }
+
+    for key in ["card_id", "trained_chara_id", "rank_score", "luck_score"] {
+        if next.get(key).is_none_or(serde_json::Value::is_null) {
+            if let Some(val) = prev.get(key).filter(|v| !v.is_null()) {
+                next.insert(key.into(), val.clone());
+            }
+        }
+    }
+
+    for key in ["parents", "deck"] {
+        let next_empty = next
+            .get(key)
+            .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty));
+        if next_empty {
+            if let Some(val) = prev
+                .get(key)
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                next.insert(key.into(), val.clone());
+            }
+        }
+    }
+
+    for key in ["final_stats", "sparks"] {
+        let next_empty = next
+            .get(key)
+            .is_none_or(|v| v.is_null() || v.as_object().is_some_and(|m| m.is_empty()));
+        if next_empty {
+            if let Some(val) = prev
+                .get(key)
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            {
+                next.insert(key.into(), val.clone());
+            }
+        }
+    }
+
+    match (
+        prev.get("summary_metrics")
+            .and_then(serde_json::Value::as_object),
+        next.get("summary_metrics")
+            .and_then(serde_json::Value::as_object),
+    ) {
+        (Some(prev_metrics), Some(next_metrics)) if !prev_metrics.is_empty() => {
+            let mut merged_metrics = prev_metrics.clone();
+            for (k, v) in next_metrics {
+                if !v.is_null() {
+                    merged_metrics.insert(k.clone(), v.clone());
+                }
+            }
+            next.insert(
+                "summary_metrics".into(),
+                serde_json::Value::Object(merged_metrics),
+            );
+        }
+        (Some(prev_metrics), None) if !prev_metrics.is_empty() => {
+            next.insert(
+                "summary_metrics".into(),
+                serde_json::Value::Object(prev_metrics.clone()),
+            );
+        }
+        _ => {}
+    }
+
+    serde_json::Value::Object(next)
+}
+
+async fn fetchR2RunDoc(client: &R2Client, key: &str) -> Result<Option<serde_json::Value>> {
+    let Some(packed) = client
+        .getObject(client.runsBucket(), key)
+        .await
+        .map_err(|e| {
+            tracing::error!("R2 getObject failed for {key}: {e:?}");
+            AppError::ServiceUnavailable(format!("R2 read failed: {e}"))
+        })?
+    else {
+        return Ok(None);
+    };
+    if packed.is_empty() {
+        return Ok(None);
+    }
+    let Ok(raw) = decompressBytes(&packed) else {
+        return Ok(None);
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    if let Some(run_obj) = val.get("run").filter(|v| v.is_object()) {
+        return Ok(Some(run_obj.clone()));
+    }
+    Ok(val.is_object().then_some(val))
+}
 
 pub(crate) fn extractDeckCardIds(deck: &serde_json::Value) -> Vec<i32> {
     let Some(arr) = deck.as_array() else {
@@ -270,8 +751,8 @@ pub(crate) async fn syncTrainingRunsFromVeterans(
         run_id: Uuid,
         card_id: Option<i32>,
         scenario_id: i32,
-        deck: serde_json::Value,
-        summary_metrics: serde_json::Value,
+        deck_card_ids: Vec<i32>,
+        extra: Option<serde_json::Value>,
         vet_talent_level: Option<i32>,
         vet_skill_array: serde_json::Value,
         vet_support_card_list: serde_json::Value,
@@ -279,11 +760,11 @@ pub(crate) async fn syncTrainingRunsFromVeterans(
 
     let rows = sqlx::query_as::<_, MatchedRunVeteran>(
         r#"
-        SELECT r.run_id, r.card_id, r.scenario_id, r.deck, r.summary_metrics,
+        SELECT r.run_id, r.card_id, r.scenario_id, r.deck_card_ids, r.extra,
                v.talent_level AS vet_talent_level,
                v.skill_array AS vet_skill_array,
                v.support_card_list AS vet_support_card_list
-        FROM training_runs r
+        FROM careers r
         JOIN veteran_characters v
           ON v.account_id = r.account_id
          AND v.trained_chara_id = r.trained_chara_id
@@ -301,22 +782,24 @@ pub(crate) async fn syncTrainingRunsFromVeterans(
     .fetch_all(&mut **tx)
     .await?;
 
+    let empty_metrics = serde_json::json!({});
     for row in rows {
         let talent = row
             .vet_talent_level
             .filter(|v| (1..=5).contains(v))
             .map(|v| v as i16);
         let skills = extractFinalSkillIds(Some(&row.vet_skill_array));
+        let deck = rebuildDeck(&row.deck_card_ids, row.extra.as_ref());
         let lbs = extractDeckLimitBreaks(
-            &row.deck,
+            &deck,
             row.card_id,
             row.scenario_id,
-            &row.summary_metrics,
+            &empty_metrics,
             Some(&row.vet_support_card_list),
         );
         sqlx::query(
             r#"
-            UPDATE training_runs
+            UPDATE careers
             SET talent_level = COALESCE($2, talent_level),
                 final_skill_ids = COALESCE($3, final_skill_ids),
                 deck_limit_breaks = COALESCE($4, deck_limit_breaks)
@@ -1189,26 +1672,22 @@ pub async fn ingestCmResult(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let replay_counts: (i16, i16) = match sqlx::query_as::<_, (i64, i64)>(
-        "SELECT COUNT(*) FILTER (WHERE owner_overview->>'won' = 'true'),
-                COUNT(*) FILTER (WHERE owner_overview->>'won' = 'false')
-         FROM race_replays
+    let replay_counts: (i16, i16) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COUNT(*) FILTER (WHERE won IS TRUE),
+                COUNT(*) FILTER (WHERE won IS FALSE)
+         FROM races
          WHERE account_id = $1
            AND cm_id = $2
            AND round_no = $3
            AND race_kind IN ('cm', 'champions_meeting')
-           AND owner_overview IS NOT NULL",
+           AND has_overview = TRUE",
     )
     .bind(&account_id)
     .bind(req.cm_id)
     .bind(req.round_no)
     .fetch_one(&mut *tx)
     .await
-    {
-        Ok((w, l)) => (w.min(32767) as i16, l.min(32767) as i16),
-        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => (0, 0),
-        Err(err) => return Err(err.into()),
-    };
+    .map(|(w, l)| (w.min(32767) as i16, l.min(32767) as i16))?;
 
     let is_partial = req.is_partial
         || req
@@ -1852,21 +2331,48 @@ struct ExistingTrainingRunState {
     run_mode: String,
     status: String,
     has_turn_log: bool,
-    turn_count: i32,
-    last_turn: Option<i32>,
+    turn_count: i16,
+    last_turn: Option<i16>,
     saved_turns: Vec<i16>,
-    r2_key: Option<String>,
-    r2_prefix: Option<String>,
-    r2_turns_prefix: Option<String>,
-    r2_size_bytes: Option<i64>,
+    file_format: i16,
+    file_month: Option<NaiveDate>,
+    file_bytes: Option<i32>,
     rollup_counted: bool,
+}
+
+impl ExistingTrainingRunState {
+    fn folderPrefix(&self, run_id: Uuid) -> Option<String> {
+        let month = self.file_month?;
+        let mode = if self.run_mode == "independent" {
+            RunMode::Independent
+        } else {
+            RunMode::Manual
+        };
+        Some(runFolderPrefix(
+            &self.account_id,
+            mode,
+            &month.format("%Y-%m").to_string(),
+            run_id,
+        ))
+    }
+
+    fn turnsPrefix(&self, run_id: Uuid) -> Option<String> {
+        (self.run_mode == "manual")
+            .then(|| self.folderPrefix(run_id).map(|p| runTurnsPrefix(&p)))
+            .flatten()
+    }
+
+    fn r2Key(&self, run_id: Uuid) -> Option<String> {
+        (self.file_format == 1)
+            .then(|| self.folderPrefix(run_id).map(|p| runLogZstKey(&p)))
+            .flatten()
+    }
 }
 
 fn runOwnedByAnotherAccount() -> AppError {
     AppError::BadRequest("run_id already exists for another account".into())
 }
 
-/// Loads the stored run, rejecting a run_id that belongs to a different account.
 async fn fetchExistingRunState(
     db: impl sqlx::PgExecutor<'_>,
     account_id: &str,
@@ -1874,10 +2380,13 @@ async fn fetchExistingRunState(
 ) -> Result<Option<ExistingTrainingRunState>> {
     let row = sqlx::query_as::<_, ExistingTrainingRunState>(
         r#"
-        SELECT account_id, run_mode, status, has_turn_log, turn_count, last_turn, saved_turns,
-               r2_key, r2_prefix, r2_turns_prefix, r2_size_bytes, rollup_counted
-        FROM training_runs
-        WHERE run_id = $1
+        SELECT c.account_id, c.run_mode, c.status, c.has_turn_log, c.turn_count, c.last_turn,
+               COALESCE(cc.saved_turns, '{}') AS saved_turns,
+               c.file_format, c.file_month, c.file_bytes,
+               COALESCE(cc.rollup_counted, FALSE) AS rollup_counted
+        FROM careers c
+        LEFT JOIN career_checks cc ON cc.run_id = c.run_id
+        WHERE c.run_id = $1
         "#,
     )
     .bind(run_id)
@@ -2002,18 +2511,19 @@ pub async fn ingestTrainingRunTurns(
         }
     }
 
-    let has_run_doc_fields = req
+    let has_final_stats = req
         .final_stats
         .as_ref()
-        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-        || req
-            .deck
-            .as_ref()
-            .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-        || req
-            .summary_metrics
-            .as_ref()
-            .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+        .is_some_and(|v| !v.is_null() && *v != serde_json::json!({}));
+    let has_deck = req
+        .deck
+        .as_ref()
+        .is_some_and(|v| !v.is_null() && *v != serde_json::json!([]));
+    let has_summary_metrics = req
+        .summary_metrics
+        .as_ref()
+        .is_some_and(|v| !v.is_null() && *v != serde_json::json!({}));
+    let has_run_doc_fields = has_final_stats || has_deck || has_summary_metrics;
     let final_stats = req.final_stats.unwrap_or_else(|| serde_json::json!({}));
     let deck = req.deck.unwrap_or_else(|| serde_json::json!([]));
     let summary_metrics = req.summary_metrics.unwrap_or_else(|| serde_json::json!({}));
@@ -2054,31 +2564,27 @@ pub async fn ingestTrainingRunTurns(
                 deleted: 0,
                 total: i64::from(ex.turn_count),
                 id: Some(req.run_id),
-                r2_key: ex.r2_key.clone(),
-                r2_prefix: ex.r2_prefix.clone(),
-                r2_turns_prefix: ex.r2_turns_prefix.clone(),
+                r2_key: ex.r2Key(req.run_id),
+                r2_prefix: ex.folderPrefix(req.run_id),
+                r2_turns_prefix: ex.turnsPrefix(req.run_id),
             });
         }
     }
 
     let now = Utc::now();
     let started_at = req.started_at.unwrap_or(now);
-    let month_bucket = started_at.format("%Y-%m").to_string();
+    let file_month = existing
+        .as_ref()
+        .and_then(|e| e.file_month)
+        .unwrap_or_else(|| firstOfMonthUtc(started_at));
+    let month_bucket = file_month.format("%Y-%m").to_string();
     let is_new_row = existing.is_none();
 
-    let prefix = existing
-        .as_ref()
-        .and_then(|e| e.r2_prefix.clone())
-        .unwrap_or_else(|| {
-            runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, req.run_id)
-        });
-    let turns_prefix = existing
-        .as_ref()
-        .and_then(|e| e.r2_turns_prefix.clone())
-        .unwrap_or_else(|| runTurnsPrefix(&prefix));
-    let existing_meta_key = existing.as_ref().and_then(|e| e.r2_key.clone());
+    let prefix = runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, req.run_id);
+    let turns_prefix = runTurnsPrefix(&prefix);
+    let mut response_r2_key = existing.as_ref().and_then(|e| e.r2Key(req.run_id));
 
-    let mut uploaded_keys = Vec::with_capacity(turns.len());
+    let mut uploaded_keys = Vec::with_capacity(turns.len() + 1);
     let mut uploaded_turns = BTreeSet::new();
     let mut batch_bytes = 0i64;
 
@@ -2102,13 +2608,14 @@ pub async fn ingestTrainingRunTurns(
 
     let mut wrote_workdir = false;
     if let Some(wd) = work_dir.filter(|w| w.isConfigured()) {
-        let mut jsonl_lines = Vec::with_capacity(turn_docs.len() + usize::from(has_run_doc_fields));
+        let write_run_doc = has_run_doc_fields && !is_finished;
+        let mut jsonl_lines = Vec::with_capacity(turn_docs.len() + usize::from(write_run_doc));
         for (_, turn_doc) in &turn_docs {
             let line = serde_json::to_vec(&serde_json::json!({ "turn_doc": turn_doc }))
                 .map_err(|e| AppError::Internal(format!("Failed to serialize turn line: {e}")))?;
             jsonl_lines.push(line);
         }
-        if has_run_doc_fields {
+        if write_run_doc {
             let run_doc = serde_json::json!({
                 "v": 2,
                 "run_id": req.run_id,
@@ -2142,6 +2649,17 @@ pub async fn ingestTrainingRunTurns(
                 "R2 storage is not configured for manual run turns".into(),
             )
         })?;
+        let existing_doc = if has_run_doc_fields && !is_finished && !is_new_row {
+            match fetchR2RunDoc(client, &runMetaKey(&prefix)).await? {
+                Some(doc) => Some(doc),
+                None if existing.as_ref().is_some_and(|e| e.file_format == 1) => {
+                    fetchR2RunDoc(client, &runLogZstKey(&prefix)).await?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         for (turn, turn_doc) in &turn_docs {
             let key = runTurnKey(&turns_prefix, *turn);
             match uploadGzipJson(client, &key, turn_doc).await {
@@ -2157,10 +2675,53 @@ pub async fn ingestTrainingRunTurns(
                 }
             }
         }
+        if has_run_doc_fields && !is_finished {
+            let meta_key = runMetaKey(&prefix);
+            let run_doc = mergeRunDoc(
+                existing_doc,
+                serde_json::json!({
+                    "v": 2,
+                    "run_id": req.run_id,
+                    "account_id": account_id,
+                    "region": region,
+                    "scenario_id": req.scenario_id,
+                    "card_id": req.card_id,
+                    "run_mode": "manual",
+                    "status": "in_progress",
+                    "final_stats": final_stats,
+                    "deck": deck,
+                    "summary_metrics": summary_metrics,
+                    "started_at": started_at,
+                }),
+            );
+            match uploadGzipJson(client, &meta_key, &run_doc).await {
+                Ok(size) => {
+                    batch_bytes += size;
+                    if is_new_row {
+                        uploaded_keys.push(meta_key.clone());
+                    }
+                    if response_r2_key.is_none() {
+                        response_r2_key = Some(meta_key);
+                    }
+                }
+                Err(err) => {
+                    for k in uploaded_keys {
+                        let _ = client.deleteObject(client.runsBucket(), &k).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
     }
 
-    let deck_card_ids = extractDeckCardIds(&deck);
-    let stats = extractFinalStats(&final_stats);
+    let run_check_deck_ids = extractDeckCardIds(&deck);
+    let (deck_card_ids, extra_deck) = extractCareerDeck(&deck);
+    let (stats, extra_final_stats) = extractCareerFinalStats(&final_stats);
+    let deck_limit_breaks =
+        extractDeckLimitBreaks(&deck, req.card_id, req.scenario_id, &summary_metrics, None);
+    let metrics = extractSummaryMetricsColumns(&summary_metrics);
+    let extra = buildCareerExtra(extra_final_stats, extra_deck, None);
+    let batch_bytes_i32 = i32::try_from(batch_bytes.clamp(0, i64::from(i32::MAX))).ok();
 
     let db_result: Result<(i32, bool)> = async {
         let mut tx = db.begin().await?;
@@ -2179,10 +2740,14 @@ pub async fn ingestTrainingRunTurns(
             .as_ref()
             .map(|e| e.saved_turns.as_slice())
             .unwrap_or(&[]);
-        let prev_turn_count = locked_existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
+        let prev_turn_count = locked_existing
+            .as_ref()
+            .map(|e| i32::from(e.turn_count))
+            .unwrap_or(0);
         let prev_last_turn = locked_existing
             .as_ref()
             .and_then(|e| e.last_turn)
+            .map(i32::from)
             .unwrap_or(0);
         let (new_saved_turns, new_turn_count, new_last_turn) = resolveTurnCounts(
             prev_saved_turns,
@@ -2192,132 +2757,198 @@ pub async fn ingestTrainingRunTurns(
             0,
             0,
         );
+        let new_turn_count_i16 = i16::try_from(new_turn_count).unwrap_or(i16::MAX);
+        let new_last_turn_i16 = (new_last_turn > 0)
+            .then(|| i16::try_from(new_last_turn).unwrap_or(i16::MAX));
+        let repack_now = locked_existing
+            .as_ref()
+            .is_some_and(|e| matches!(e.status.as_str(), "completed" | "abandoned"));
 
         let written = sqlx::query(
             r#"
-            INSERT INTO training_runs (
-                run_id, account_id, card_id, scenario_id, region,
-                run_mode, status, has_turn_log, turn_count, last_turn, saved_turns,
-                r2_key, r2_prefix, r2_turns_prefix, r2_size_bytes,
-                final_stats, deck, deck_card_ids,
-                speed, stamina, power, guts, wit, total_stats,
-                summary_metrics,
-                visibility, share_scope, redact_trainer, rollup_counted, started_at, signed
+            INSERT INTO careers (
+                run_id, account_id, region, run_mode, status, scenario_id, card_id,
+                started_at, created_at, updated_at,
+                has_turn_log, turn_count, last_turn,
+                speed, stamina, power, guts, wit,
+                deck_card_ids, deck_limit_breaks,
+                fans, races_run, unspent_sp,
+                extra,
+                signed, bot_verification,
+                file_format, file_month, file_bytes,
+                visibility, share_scope, redact_trainer, auto_shared, sharing_decided
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                'manual', 'in_progress', TRUE, $6, $7, $8,
-                $9, $10, $11, $12,
-                $13, $14, $15,
-                $16, $17, $18, $19, $20, $21,
-                $22,
-                'private', 'summary_only', FALSE, FALSE, $23, $24
+                $1, $2, $3, 'manual', 'in_progress', $4, $5,
+                $6, NOW(), NOW(),
+                TRUE, $7, $8,
+                $9, $10, $11, $12, $13,
+                $14, $15,
+                $16, $17, $18,
+                $19,
+                $20, 'unseen',
+                0, $21, $22,
+                'private', 'summary_only', FALSE, FALSE, FALSE
             )
             ON CONFLICT (run_id) DO UPDATE SET
-                card_id = COALESCE(EXCLUDED.card_id, training_runs.card_id),
+                card_id = COALESCE(EXCLUDED.card_id, careers.card_id),
                 region = EXCLUDED.region,
                 status = CASE
-                    WHEN training_runs.status = 'completed' THEN 'completed'
+                    WHEN careers.status = 'completed' THEN 'completed'
                     ELSE 'in_progress'
                 END,
                 has_turn_log = TRUE,
-                turn_count = GREATEST(training_runs.turn_count, EXCLUDED.turn_count),
-                last_turn = GREATEST(COALESCE(training_runs.last_turn, 0), EXCLUDED.last_turn),
-                saved_turns = CASE
-                    WHEN cardinality(EXCLUDED.saved_turns) > 0 THEN EXCLUDED.saved_turns
-                    ELSE training_runs.saved_turns
-                END,
-                r2_key = training_runs.r2_key,
-                r2_prefix = COALESCE(training_runs.r2_prefix, EXCLUDED.r2_prefix),
-                r2_turns_prefix = COALESCE(training_runs.r2_turns_prefix, EXCLUDED.r2_turns_prefix),
-                r2_size_bytes = COALESCE(training_runs.r2_size_bytes, 0) + COALESCE(EXCLUDED.r2_size_bytes, 0),
-                final_stats = CASE
-                    WHEN training_runs.status = 'completed' AND training_runs.final_stats <> '{}'::jsonb
-                        THEN training_runs.final_stats
-                    WHEN EXCLUDED.final_stats <> '{}'::jsonb THEN EXCLUDED.final_stats
-                    ELSE training_runs.final_stats
-                END,
-                deck = CASE
-                    WHEN training_runs.status = 'completed' AND jsonb_array_length(training_runs.deck) > 0
-                        THEN training_runs.deck
-                    WHEN jsonb_array_length(EXCLUDED.deck) > 0 THEN EXCLUDED.deck
-                    ELSE training_runs.deck
-                END,
-                deck_card_ids = CASE
-                    WHEN training_runs.status = 'completed' AND cardinality(training_runs.deck_card_ids) > 0
-                        THEN training_runs.deck_card_ids
-                    WHEN cardinality(EXCLUDED.deck_card_ids) > 0 THEN EXCLUDED.deck_card_ids
-                    ELSE training_runs.deck_card_ids
-                END,
+                turn_count = GREATEST(careers.turn_count, EXCLUDED.turn_count),
+                last_turn = NULLIF(
+                    GREATEST(COALESCE(careers.last_turn, 0::smallint), COALESCE(EXCLUDED.last_turn, 0::smallint)),
+                    0::smallint
+                ),
                 speed = CASE
-                    WHEN training_runs.status = 'completed' AND training_runs.speed IS NOT NULL
-                        THEN training_runs.speed
-                    ELSE COALESCE(EXCLUDED.speed, training_runs.speed)
+                    WHEN careers.status = 'completed' AND (
+                        careers.speed IS NOT NULL OR careers.stamina IS NOT NULL
+                        OR careers.power IS NOT NULL OR careers.guts IS NOT NULL
+                        OR careers.wit IS NOT NULL
+                        OR (careers.extra IS NOT NULL AND careers.extra ? 'final_stats')
+                    ) THEN careers.speed
+                    WHEN $23 THEN EXCLUDED.speed
+                    ELSE careers.speed
                 END,
                 stamina = CASE
-                    WHEN training_runs.status = 'completed' AND training_runs.stamina IS NOT NULL
-                        THEN training_runs.stamina
-                    ELSE COALESCE(EXCLUDED.stamina, training_runs.stamina)
+                    WHEN careers.status = 'completed' AND (
+                        careers.speed IS NOT NULL OR careers.stamina IS NOT NULL
+                        OR careers.power IS NOT NULL OR careers.guts IS NOT NULL
+                        OR careers.wit IS NOT NULL
+                        OR (careers.extra IS NOT NULL AND careers.extra ? 'final_stats')
+                    ) THEN careers.stamina
+                    WHEN $23 THEN EXCLUDED.stamina
+                    ELSE careers.stamina
                 END,
                 power = CASE
-                    WHEN training_runs.status = 'completed' AND training_runs.power IS NOT NULL
-                        THEN training_runs.power
-                    ELSE COALESCE(EXCLUDED.power, training_runs.power)
+                    WHEN careers.status = 'completed' AND (
+                        careers.speed IS NOT NULL OR careers.stamina IS NOT NULL
+                        OR careers.power IS NOT NULL OR careers.guts IS NOT NULL
+                        OR careers.wit IS NOT NULL
+                        OR (careers.extra IS NOT NULL AND careers.extra ? 'final_stats')
+                    ) THEN careers.power
+                    WHEN $23 THEN EXCLUDED.power
+                    ELSE careers.power
                 END,
                 guts = CASE
-                    WHEN training_runs.status = 'completed' AND training_runs.guts IS NOT NULL
-                        THEN training_runs.guts
-                    ELSE COALESCE(EXCLUDED.guts, training_runs.guts)
+                    WHEN careers.status = 'completed' AND (
+                        careers.speed IS NOT NULL OR careers.stamina IS NOT NULL
+                        OR careers.power IS NOT NULL OR careers.guts IS NOT NULL
+                        OR careers.wit IS NOT NULL
+                        OR (careers.extra IS NOT NULL AND careers.extra ? 'final_stats')
+                    ) THEN careers.guts
+                    WHEN $23 THEN EXCLUDED.guts
+                    ELSE careers.guts
                 END,
                 wit = CASE
-                    WHEN training_runs.status = 'completed' AND training_runs.wit IS NOT NULL
-                        THEN training_runs.wit
-                    ELSE COALESCE(EXCLUDED.wit, training_runs.wit)
+                    WHEN careers.status = 'completed' AND (
+                        careers.speed IS NOT NULL OR careers.stamina IS NOT NULL
+                        OR careers.power IS NOT NULL OR careers.guts IS NOT NULL
+                        OR careers.wit IS NOT NULL
+                        OR (careers.extra IS NOT NULL AND careers.extra ? 'final_stats')
+                    ) THEN careers.wit
+                    WHEN $23 THEN EXCLUDED.wit
+                    ELSE careers.wit
                 END,
-                total_stats = CASE
-                    WHEN training_runs.status = 'completed' AND training_runs.total_stats IS NOT NULL
-                        THEN training_runs.total_stats
-                    ELSE COALESCE(EXCLUDED.total_stats, training_runs.total_stats)
+                deck_card_ids = CASE
+                    WHEN careers.status = 'completed' AND (
+                        cardinality(careers.deck_card_ids) > 0
+                        OR (careers.extra IS NOT NULL AND careers.extra ? 'deck')
+                    ) THEN careers.deck_card_ids
+                    WHEN $24 THEN EXCLUDED.deck_card_ids
+                    ELSE careers.deck_card_ids
                 END,
-                summary_metrics = CASE
-                    WHEN training_runs.status = 'completed' AND training_runs.summary_metrics <> '{}'::jsonb
-                        THEN training_runs.summary_metrics
-                    WHEN EXCLUDED.summary_metrics <> '{}'::jsonb THEN EXCLUDED.summary_metrics
-                    ELSE training_runs.summary_metrics
+                deck_limit_breaks = CASE
+                    WHEN careers.status = 'completed' AND careers.deck_limit_breaks IS NOT NULL
+                        THEN careers.deck_limit_breaks
+                    ELSE COALESCE(EXCLUDED.deck_limit_breaks, careers.deck_limit_breaks)
                 END,
-                -- One unsigned upload is enough to lose the mark, and nothing brings it back.
-                signed = training_runs.signed AND EXCLUDED.signed,
-                compaction_due = CASE
-                    WHEN training_runs.status IN ('completed', 'abandoned') THEN NOW()
-                    ELSE training_runs.compaction_due
+                fans = CASE
+                    WHEN careers.status = 'completed' AND (
+                        careers.fans IS NOT NULL OR careers.races_run IS NOT NULL OR careers.unspent_sp IS NOT NULL
+                    ) THEN careers.fans
+                    WHEN $25 THEN COALESCE(EXCLUDED.fans, careers.fans)
+                    ELSE careers.fans
                 END,
+                races_run = CASE
+                    WHEN careers.status = 'completed' AND (
+                        careers.fans IS NOT NULL OR careers.races_run IS NOT NULL OR careers.unspent_sp IS NOT NULL
+                    ) THEN careers.races_run
+                    WHEN $25 THEN COALESCE(EXCLUDED.races_run, careers.races_run)
+                    ELSE careers.races_run
+                END,
+                unspent_sp = CASE
+                    WHEN careers.status = 'completed' AND (
+                        careers.fans IS NOT NULL OR careers.races_run IS NOT NULL OR careers.unspent_sp IS NOT NULL
+                    ) THEN careers.unspent_sp
+                    WHEN $25 THEN COALESCE(EXCLUDED.unspent_sp, careers.unspent_sp)
+                    ELSE careers.unspent_sp
+                END,
+                extra = NULLIF(
+                    jsonb_strip_nulls(jsonb_build_object(
+                        'final_stats', CASE
+                            WHEN careers.status = 'completed' AND (
+                                careers.speed IS NOT NULL OR careers.stamina IS NOT NULL
+                                OR careers.power IS NOT NULL OR careers.guts IS NOT NULL
+                                OR careers.wit IS NOT NULL
+                                OR (careers.extra IS NOT NULL AND careers.extra ? 'final_stats')
+                            ) THEN careers.extra->'final_stats'
+                            WHEN $23 THEN EXCLUDED.extra->'final_stats'
+                            ELSE careers.extra->'final_stats'
+                        END,
+                        'deck', CASE
+                            WHEN careers.status = 'completed' AND (
+                                cardinality(careers.deck_card_ids) > 0
+                                OR (careers.extra IS NOT NULL AND careers.extra ? 'deck')
+                            ) THEN careers.extra->'deck'
+                            WHEN $24 THEN EXCLUDED.extra->'deck'
+                            ELSE careers.extra->'deck'
+                        END,
+                        'sparks', careers.extra->'sparks'
+                    )),
+                    '{}'::jsonb
+                ),
+                signed = careers.signed AND EXCLUDED.signed,
+                file_month = COALESCE(careers.file_month, EXCLUDED.file_month),
+                file_bytes = CASE
+                    WHEN careers.file_format = 1 THEN careers.file_bytes
+                    ELSE LEAST(
+                        2147483647,
+                        COALESCE(careers.file_bytes, 0)::bigint + COALESCE(EXCLUDED.file_bytes, 0)::bigint
+                    )::integer
+                END,
+                started_at = COALESCE(careers.started_at, EXCLUDED.started_at),
                 updated_at = NOW()
-            WHERE training_runs.account_id = EXCLUDED.account_id
+            WHERE careers.account_id = EXCLUDED.account_id
             "#,
         )
         .bind(req.run_id)
         .bind(&account_id)
-        .bind(req.card_id)
-        .bind(req.scenario_id)
         .bind(&region)
-        .bind(new_turn_count)
-        .bind(new_last_turn)
-        .bind(&new_saved_turns)
-        .bind(Option::<String>::None)
-        .bind(&prefix)
-        .bind(&turns_prefix)
-        .bind(batch_bytes)
-        .bind(&final_stats)
-        .bind(&deck)
-        .bind(&deck_card_ids)
+        .bind(req.scenario_id)
+        .bind(req.card_id)
+        .bind(started_at)
+        .bind(new_turn_count_i16)
+        .bind(new_last_turn_i16)
         .bind(stats.speed)
         .bind(stats.stamina)
         .bind(stats.power)
         .bind(stats.guts)
         .bind(stats.wit)
-        .bind(stats.total)
-        .bind(&summary_metrics)
-        .bind(started_at)
+        .bind(&deck_card_ids)
+        .bind(&deck_limit_breaks)
+        .bind(metrics.fans)
+        .bind(metrics.races_run)
+        .bind(metrics.unspent_sp)
+        .bind(&extra)
         .bind(req.is_signed)
+        .bind(file_month)
+        .bind(batch_bytes_i32)
+        .bind(has_final_stats)
+        .bind(has_deck)
+        .bind(has_summary_metrics)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -2325,6 +2956,30 @@ pub async fn ingestTrainingRunTurns(
         if written == 0 {
             return Err(runOwnedByAnotherAccount());
         }
+
+        sqlx::query(
+            r#"
+            INSERT INTO career_checks (
+                run_id, saved_turns, pack_due, rollup_counted
+            ) VALUES (
+                $1, $2, CASE WHEN $3 THEN date_trunc('second', NOW()) ELSE NULL END, FALSE
+            )
+            ON CONFLICT (run_id) DO UPDATE SET
+                saved_turns = CASE
+                    WHEN cardinality(EXCLUDED.saved_turns) > 0 THEN EXCLUDED.saved_turns
+                    ELSE career_checks.saved_turns
+                END,
+                pack_due = CASE
+                    WHEN $3 THEN date_trunc('second', NOW())
+                    ELSE career_checks.pack_due
+                END
+            "#,
+        )
+        .bind(req.run_id)
+        .bind(&new_saved_turns)
+        .bind(repack_now)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         Ok((new_turn_count, locked_existing.is_none()))
@@ -2346,7 +3001,7 @@ pub async fn ingestTrainingRunTurns(
     };
 
     if !is_finished {
-        let build = (req.card_id, deck_card_ids.as_slice());
+        let build = (req.card_id, run_check_deck_ids.as_slice());
         run_check::noteTurns(db, req.run_id, log, &turns, build, req.seen_at.unwrap_or(now)).await;
     }
 
@@ -2359,7 +3014,7 @@ pub async fn ingestTrainingRunTurns(
         deleted: 0,
         total: i64::from(new_turn_count),
         id: Some(req.run_id),
-        r2_key: existing_meta_key,
+        r2_key: response_r2_key,
         r2_prefix: Some(prefix),
         r2_turns_prefix: Some(turns_prefix),
     })
@@ -2421,14 +3076,15 @@ pub async fn ingestTrainingRun(
                 deleted: 0,
                 total: 1,
                 id: Some(run_id),
-                r2_key: ex.r2_key.clone(),
-                r2_prefix: ex.r2_prefix.clone(),
-                r2_turns_prefix: ex.r2_turns_prefix.clone(),
+                r2_key: ex.r2Key(run_id),
+                r2_prefix: ex.folderPrefix(run_id),
+                r2_turns_prefix: ex.turnsPrefix(run_id),
             });
         }
     }
 
     let existing_is_completed = existing.as_ref().is_some_and(|e| e.status == "completed");
+    let is_new_row = existing.is_none();
     let log = match req.run_mode {
         RunMode::Manual => run_check::load(db, &account_id, run_id).await,
         RunMode::Independent => None,
@@ -2436,36 +3092,37 @@ pub async fn ingestTrainingRun(
     let now = Utc::now();
     let completed_at = req.completed_at.unwrap_or(now);
     let folder_ts = req.started_at.unwrap_or(completed_at);
-    let month_bucket = folder_ts.format("%Y-%m").to_string();
+    let file_month = existing
+        .as_ref()
+        .and_then(|e| e.file_month)
+        .unwrap_or_else(|| firstOfMonthUtc(folder_ts));
+    let month_bucket = file_month.format("%Y-%m").to_string();
 
     let (
         has_turn_log,
+        file_format,
         r2_key,
         r2_prefix,
         r2_turns_prefix,
-        r2_size_bytes,
+        file_bytes,
         extracted_turns,
         uploaded_turn_keys,
         uploaded_turns,
     ) = match req.run_mode {
         RunMode::Manual => {
-            let prefix = existing
-                .as_ref()
-                .and_then(|e| e.r2_prefix.clone())
-                .unwrap_or_else(|| {
-                    runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, run_id)
-                });
-            let turns_prefix = existing
-                .as_ref()
-                .and_then(|e| e.r2_turns_prefix.clone())
-                .unwrap_or_else(|| runTurnsPrefix(&prefix));
+            let prefix = runFolderPrefix(&account_id, RunMode::Manual, &month_bucket, run_id);
+            let turns_prefix = runTurnsPrefix(&prefix);
             let meta_key = runMetaKey(&prefix);
 
             let prev_saved_turns = existing
                 .as_ref()
                 .map(|e| e.saved_turns.as_slice())
                 .unwrap_or(&[]);
-            let mut total_size = existing.as_ref().and_then(|e| e.r2_size_bytes).unwrap_or(0);
+            let mut total_size = existing
+                .as_ref()
+                .and_then(|e| e.file_bytes)
+                .map(i64::from)
+                .unwrap_or(0);
             let mut uploaded_turn_keys = Vec::new();
             let mut extracted_turns = BTreeSet::new();
             let mut uploaded_turns = Vec::new();
@@ -2497,8 +3154,15 @@ pub async fn ingestTrainingRun(
                 uploaded_turns = turns;
             }
 
-            let prev_turn_count = existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
-            let prev_last_turn = existing.as_ref().and_then(|e| e.last_turn).unwrap_or(0);
+            let prev_turn_count = existing
+                .as_ref()
+                .map(|e| i32::from(e.turn_count))
+                .unwrap_or(0);
+            let prev_last_turn = existing
+                .as_ref()
+                .and_then(|e| e.last_turn)
+                .map(i32::from)
+                .unwrap_or(0);
             let reported_turn_count = if extracted_turns.is_empty() {
                 req.turn_count.unwrap_or(0)
             } else {
@@ -2562,13 +3226,25 @@ pub async fn ingestTrainingRun(
             }
 
             let stored_key = if wrote_workdir {
-                existing.as_ref().and_then(|e| e.r2_key.clone())
+                existing.as_ref().and_then(|e| e.r2Key(run_id))
             } else {
                 let client = r2.ok_or_else(|| {
                     AppError::ServiceUnavailable(
                         "R2 storage is not configured for manual run logs".into(),
                     )
                 })?;
+
+                let existing_doc = if !is_new_row {
+                    match fetchR2RunDoc(client, &meta_key).await? {
+                        Some(doc) => Some(doc),
+                        None if existing.as_ref().is_some_and(|e| e.file_format == 1) => {
+                            fetchR2RunDoc(client, &runLogZstKey(&prefix)).await?
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
 
                 for (turn, turn_doc) in &turn_docs {
                     let key = runTurnKey(&turns_prefix, *turn);
@@ -2589,10 +3265,11 @@ pub async fn ingestTrainingRun(
                     }
                 }
 
-                let meta_size = match uploadGzipJson(client, &meta_key, &meta_doc).await {
+                let merged_meta_doc = mergeRunDoc(existing_doc, meta_doc);
+                let meta_size = match uploadGzipJson(client, &meta_key, &merged_meta_doc).await {
                     Ok(size) => size,
                     Err(err) => {
-                        if existing.is_none() {
+                        if is_new_row {
                             for k in uploaded_turn_keys {
                                 let _ = client.deleteObject(client.runsBucket(), &k).await;
                             }
@@ -2604,30 +3281,29 @@ pub async fn ingestTrainingRun(
                 Some(meta_key)
             };
 
+            let file_bytes = i32::try_from(total_size.clamp(0, i64::from(i32::MAX))).ok();
+            let existing_format = existing.as_ref().map(|e| e.file_format).unwrap_or(0);
             (
                 true,
+                existing_format,
                 stored_key,
                 Some(prefix),
                 Some(turns_prefix),
-                Some(total_size),
+                file_bytes,
                 extracted_turns,
                 uploaded_turn_keys,
                 uploaded_turns,
             )
         }
         RunMode::Independent => {
-            let prefix = existing
-                .as_ref()
-                .and_then(|e| e.r2_prefix.clone())
-                .unwrap_or_else(|| {
-                    runFolderPrefix(&account_id, RunMode::Independent, &month_bucket, run_id)
-                });
+            let prefix = runFolderPrefix(&account_id, RunMode::Independent, &month_bucket, run_id);
             let log_zst_key = runLogZstKey(&prefix);
-            let mut uploaded_size = existing.as_ref().and_then(|e| e.r2_size_bytes);
-            let mut stored_key = existing.as_ref().and_then(|e| e.r2_key.clone());
+            let mut uploaded_size = existing.as_ref().and_then(|e| e.file_bytes);
+            let mut stored_key = existing.as_ref().and_then(|e| e.r2Key(run_id));
+            let mut next_format = existing.as_ref().map(|e| e.file_format).unwrap_or(0);
 
             if let Some(client) = r2 {
-                let meta_doc = serde_json::json!({
+                let raw_meta_doc = serde_json::json!({
                     "v": 2,
                     "run_id": run_id,
                     "account_id": account_id,
@@ -2647,6 +3323,12 @@ pub async fn ingestTrainingRun(
                     "started_at": req.started_at,
                     "completed_at": completed_at,
                 });
+                let existing_doc = if existing.as_ref().is_some_and(|e| e.file_format == 1) {
+                    fetchR2RunDoc(client, &log_zst_key).await?
+                } else {
+                    None
+                };
+                let meta_doc = mergeRunDoc(existing_doc, raw_meta_doc);
                 let log_doc = serde_json::json!({
                     "v": 3,
                     "run_id": run_id,
@@ -2660,12 +3342,14 @@ pub async fn ingestTrainingRun(
                 });
                 let log_size =
                     uploadZstdJson(client, &log_zst_key, &log_doc, ARCHIVE_ZSTD_LEVEL).await?;
-                uploaded_size = Some(log_size);
+                uploaded_size = i32::try_from(log_size.clamp(0, i64::from(i32::MAX))).ok();
                 stored_key = Some(log_zst_key);
+                next_format = 1;
             }
 
             (
                 false,
+                next_format,
                 stored_key,
                 Some(prefix),
                 None,
@@ -2677,11 +3361,19 @@ pub async fn ingestTrainingRun(
         }
     };
 
-    let is_new_row = existing.is_none();
-    let deck_card_ids = extractDeckCardIds(&req.deck);
-    let stats = extractFinalStats(&req.final_stats);
-    let (blue_stars, pink_stars) = extractSparkStars(&req.sparks);
-    let compaction_due = (req.run_mode == RunMode::Manual
+    let run_check_deck_ids = extractDeckCardIds(&req.deck);
+    let (deck_card_ids, extra_deck) = extractCareerDeck(&req.deck);
+    let (stats, extra_final_stats) = extractCareerFinalStats(&req.final_stats);
+    let (sparks_cols, extra_sparks) = extractCareerSparks(&req.sparks);
+    let metrics = extractSummaryMetricsColumns(&req.summary_metrics);
+    let extra = buildCareerExtra(extra_final_stats, extra_deck, extra_sparks);
+    let has_final_stats = !req.final_stats.is_null() && req.final_stats != serde_json::json!({});
+    let has_deck = !req.deck.is_null() && req.deck != serde_json::json!([]);
+    let has_sparks = !req.sparks.is_null() && req.sparks != serde_json::json!({});
+    let has_summary_metrics =
+        !req.summary_metrics.is_null() && req.summary_metrics != serde_json::json!({});
+    let rank_score_i32 = req.rank_score.and_then(|v| i32::try_from(v).ok());
+    let pack_due = (req.run_mode == RunMode::Manual
         && matches!(status.as_str(), "completed" | "abandoned")
         && has_turn_log)
         .then_some(now + chrono::Duration::minutes(10));
@@ -2715,16 +3407,20 @@ pub async fn ingestTrainingRun(
         let was_counted = locked_existing.as_ref().is_some_and(|e| e.rollup_counted);
         let should_count_rollup = !was_counted && status == "completed";
         let next_rollup_counted = was_counted || should_count_rollup;
-        let (saved_turns, turn_count, last_turn) = match req.run_mode {
+        let (saved_turns, turn_count_i16, last_turn_i16) = match req.run_mode {
             RunMode::Manual => {
                 let prev_saved_turns = locked_existing
                     .as_ref()
                     .map(|e| e.saved_turns.as_slice())
                     .unwrap_or(&[]);
-                let prev_turn_count = locked_existing.as_ref().map(|e| e.turn_count).unwrap_or(0);
+                let prev_turn_count = locked_existing
+                    .as_ref()
+                    .map(|e| i32::from(e.turn_count))
+                    .unwrap_or(0);
                 let prev_last_turn = locked_existing
                     .as_ref()
                     .and_then(|e| e.last_turn)
+                    .map(i32::from)
                     .unwrap_or(0);
                 let reported_turn_count = if extracted_turns.is_empty() {
                     req.turn_count.unwrap_or(0)
@@ -2739,15 +3435,23 @@ pub async fn ingestTrainingRun(
                     reported_turn_count,
                     req.last_turn.unwrap_or(0),
                 );
-                (saved, count, (last > 0).then_some(last))
+                let count_i16 = i16::try_from(count).unwrap_or(i16::MAX);
+                let last_i16 = (last > 0).then(|| i16::try_from(last).unwrap_or(i16::MAX));
+                (saved, count_i16, last_i16)
             }
-            RunMode::Independent => (Vec::new(), 0, None),
+            RunMode::Independent => (Vec::new(), 0i16, None),
         };
 
         let (mut talent_level, mut final_skill_ids, mut deck_limit_breaks) = (
             None::<i16>,
             None::<Vec<i32>>,
-            extractDeckLimitBreaks(&req.deck, req.card_id, req.scenario_id, &req.summary_metrics, None),
+            extractDeckLimitBreaks(
+                &req.deck,
+                req.card_id,
+                req.scenario_id,
+                &req.summary_metrics,
+                None,
+            ),
         );
         if status == "completed" {
             if let (Some(tcid), Some(cid)) = (
@@ -2796,138 +3500,142 @@ pub async fn ingestTrainingRun(
 
         let written = sqlx::query(
             r#"
-            INSERT INTO training_runs (
-                run_id, account_id, trained_chara_id, card_id, scenario_id, region,
-                run_mode, status, has_turn_log, turn_count, last_turn, saved_turns,
-                r2_key, r2_prefix, r2_turns_prefix, r2_size_bytes,
-                rank_score, luck_score, final_stats, deck, deck_card_ids, deck_limit_breaks,
-                speed, stamina, power, guts, wit, total_stats,
-                blue_stars, pink_stars, talent_level, final_skill_ids,
-                parents, sparks, summary_metrics, compaction_due,
-                visibility, share_scope, redact_trainer, rollup_counted, started_at, completed_at,
-                signed
+            INSERT INTO careers (
+                run_id, account_id, region, run_mode, status, scenario_id, card_id, trained_chara_id,
+                started_at, completed_at, created_at, updated_at,
+                has_turn_log, turn_count, last_turn, rank_score, luck_score,
+                speed, stamina, power, guts, wit,
+                deck_card_ids, deck_limit_breaks, talent_level, final_skill_ids,
+                fans, races_run, unspent_sp,
+                blue_type, blue_stars, pink_type, pink_stars, green_stars, white_count, sparks_3star,
+                factor_ids, factor_levels, extra,
+                signed, bot_verification,
+                file_format, file_month, file_bytes,
+                visibility, share_scope, redact_trainer, auto_shared, sharing_decided
             ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16,
-                $17, $18, $19, $20, $21, $22,
-                $23, $24, $25, $26, $27, $28,
-                $29, $30, $31, $32,
-                $33, $34, $35, $36,
-                'private', 'summary_only', FALSE, $37, $38, $39, $40
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, NOW(), NOW(),
+                $11, $12, $13, $14, $15,
+                $16, $17, $18, $19, $20,
+                $21, $22, $23, $24,
+                $25, $26, $27,
+                $28, $29, $30, $31, $32, $33, $34,
+                $35, $36, $37,
+                $38, 'unseen',
+                $39, $40, $41,
+                'private', 'summary_only', FALSE, FALSE, FALSE
             )
             ON CONFLICT (run_id) DO UPDATE SET
-                trained_chara_id = COALESCE(EXCLUDED.trained_chara_id, training_runs.trained_chara_id),
-                card_id = COALESCE(EXCLUDED.card_id, training_runs.card_id),
+                trained_chara_id = COALESCE(EXCLUDED.trained_chara_id, careers.trained_chara_id),
+                card_id = COALESCE(EXCLUDED.card_id, careers.card_id),
                 region = EXCLUDED.region,
                 status = CASE
-                    WHEN training_runs.status = 'completed' THEN 'completed'
+                    WHEN careers.status = 'completed' THEN 'completed'
                     ELSE EXCLUDED.status
                 END,
-                has_turn_log = training_runs.has_turn_log OR EXCLUDED.has_turn_log,
-                turn_count = GREATEST(training_runs.turn_count, EXCLUDED.turn_count),
-                last_turn = GREATEST(COALESCE(training_runs.last_turn, 0), COALESCE(EXCLUDED.last_turn, 0)),
-                saved_turns = CASE
-                    WHEN cardinality(EXCLUDED.saved_turns) > 0 THEN EXCLUDED.saved_turns
-                    ELSE training_runs.saved_turns
-                END,
-                r2_key = COALESCE(EXCLUDED.r2_key, training_runs.r2_key),
-                r2_prefix = COALESCE(training_runs.r2_prefix, EXCLUDED.r2_prefix),
-                r2_turns_prefix = COALESCE(training_runs.r2_turns_prefix, EXCLUDED.r2_turns_prefix),
-                r2_size_bytes = COALESCE(EXCLUDED.r2_size_bytes, training_runs.r2_size_bytes),
-                rank_score = COALESCE(EXCLUDED.rank_score, training_runs.rank_score),
-                luck_score = COALESCE(EXCLUDED.luck_score, training_runs.luck_score),
-                final_stats = CASE
-                    WHEN EXCLUDED.final_stats <> '{}'::jsonb THEN EXCLUDED.final_stats
-                    ELSE training_runs.final_stats
-                END,
-                deck = CASE
-                    WHEN jsonb_array_length(EXCLUDED.deck) > 0 THEN EXCLUDED.deck
-                    ELSE training_runs.deck
-                END,
+                has_turn_log = careers.has_turn_log OR EXCLUDED.has_turn_log,
+                turn_count = GREATEST(careers.turn_count, EXCLUDED.turn_count),
+                last_turn = NULLIF(
+                    GREATEST(COALESCE(careers.last_turn, 0::smallint), COALESCE(EXCLUDED.last_turn, 0::smallint)),
+                    0::smallint
+                ),
+                rank_score = COALESCE(EXCLUDED.rank_score, careers.rank_score),
+                luck_score = COALESCE(EXCLUDED.luck_score, careers.luck_score),
+                speed = CASE WHEN $42 THEN EXCLUDED.speed ELSE careers.speed END,
+                stamina = CASE WHEN $42 THEN EXCLUDED.stamina ELSE careers.stamina END,
+                power = CASE WHEN $42 THEN EXCLUDED.power ELSE careers.power END,
+                guts = CASE WHEN $42 THEN EXCLUDED.guts ELSE careers.guts END,
+                wit = CASE WHEN $42 THEN EXCLUDED.wit ELSE careers.wit END,
                 deck_card_ids = CASE
-                    WHEN cardinality(EXCLUDED.deck_card_ids) > 0 THEN EXCLUDED.deck_card_ids
-                    ELSE training_runs.deck_card_ids
+                    WHEN $43 THEN EXCLUDED.deck_card_ids
+                    ELSE careers.deck_card_ids
                 END,
-                deck_limit_breaks = COALESCE(EXCLUDED.deck_limit_breaks, training_runs.deck_limit_breaks),
-                speed = COALESCE(EXCLUDED.speed, training_runs.speed),
-                stamina = COALESCE(EXCLUDED.stamina, training_runs.stamina),
-                power = COALESCE(EXCLUDED.power, training_runs.power),
-                guts = COALESCE(EXCLUDED.guts, training_runs.guts),
-                wit = COALESCE(EXCLUDED.wit, training_runs.wit),
-                total_stats = COALESCE(EXCLUDED.total_stats, training_runs.total_stats),
-                blue_stars = COALESCE(EXCLUDED.blue_stars, training_runs.blue_stars),
-                pink_stars = COALESCE(EXCLUDED.pink_stars, training_runs.pink_stars),
-                talent_level = COALESCE(EXCLUDED.talent_level, training_runs.talent_level),
-                final_skill_ids = COALESCE(EXCLUDED.final_skill_ids, training_runs.final_skill_ids),
-                parents = CASE
-                    WHEN jsonb_array_length(EXCLUDED.parents) > 0 THEN EXCLUDED.parents
-                    ELSE training_runs.parents
+                deck_limit_breaks = COALESCE(EXCLUDED.deck_limit_breaks, careers.deck_limit_breaks),
+                talent_level = COALESCE(EXCLUDED.talent_level, careers.talent_level),
+                final_skill_ids = COALESCE(EXCLUDED.final_skill_ids, careers.final_skill_ids),
+                fans = CASE WHEN $45 THEN COALESCE(EXCLUDED.fans, careers.fans) ELSE careers.fans END,
+                races_run = CASE WHEN $45 THEN COALESCE(EXCLUDED.races_run, careers.races_run) ELSE careers.races_run END,
+                unspent_sp = CASE WHEN $45 THEN COALESCE(EXCLUDED.unspent_sp, careers.unspent_sp) ELSE careers.unspent_sp END,
+                blue_type = CASE WHEN $44 THEN EXCLUDED.blue_type ELSE careers.blue_type END,
+                blue_stars = CASE WHEN $44 THEN COALESCE(EXCLUDED.blue_stars, careers.blue_stars) ELSE careers.blue_stars END,
+                pink_type = CASE WHEN $44 THEN EXCLUDED.pink_type ELSE careers.pink_type END,
+                pink_stars = CASE WHEN $44 THEN COALESCE(EXCLUDED.pink_stars, careers.pink_stars) ELSE careers.pink_stars END,
+                green_stars = CASE WHEN $44 THEN EXCLUDED.green_stars ELSE careers.green_stars END,
+                white_count = CASE WHEN $44 THEN EXCLUDED.white_count ELSE careers.white_count END,
+                sparks_3star = CASE WHEN $44 THEN EXCLUDED.sparks_3star ELSE careers.sparks_3star END,
+                factor_ids = CASE WHEN $44 THEN EXCLUDED.factor_ids ELSE careers.factor_ids END,
+                factor_levels = CASE WHEN $44 THEN EXCLUDED.factor_levels ELSE careers.factor_levels END,
+                extra = NULLIF(
+                    jsonb_strip_nulls(jsonb_build_object(
+                        'final_stats', CASE WHEN $42 THEN EXCLUDED.extra->'final_stats' ELSE careers.extra->'final_stats' END,
+                        'deck', CASE WHEN $43 THEN EXCLUDED.extra->'deck' ELSE careers.extra->'deck' END,
+                        'sparks', CASE WHEN $44 THEN EXCLUDED.extra->'sparks' ELSE careers.extra->'sparks' END
+                    )),
+                    '{}'::jsonb
+                ),
+                file_format = GREATEST(careers.file_format, EXCLUDED.file_format),
+                file_month = COALESCE(careers.file_month, EXCLUDED.file_month),
+                file_bytes = CASE
+                    WHEN careers.file_format = 1 AND EXCLUDED.file_format = 0 THEN careers.file_bytes
+                    ELSE COALESCE(EXCLUDED.file_bytes, careers.file_bytes)
                 END,
-                sparks = CASE
-                    WHEN EXCLUDED.sparks <> '{}'::jsonb THEN EXCLUDED.sparks
-                    ELSE training_runs.sparks
-                END,
-                summary_metrics = CASE
-                    WHEN EXCLUDED.summary_metrics <> '{}'::jsonb THEN EXCLUDED.summary_metrics
-                    ELSE training_runs.summary_metrics
-                END,
-                compaction_due = COALESCE(EXCLUDED.compaction_due, training_runs.compaction_due),
-                rollup_counted = training_runs.rollup_counted OR EXCLUDED.rollup_counted,
-                started_at = COALESCE(training_runs.started_at, EXCLUDED.started_at),
+                started_at = COALESCE(careers.started_at, EXCLUDED.started_at),
                 completed_at = EXCLUDED.completed_at,
-                -- One unsigned upload is enough to lose the mark, and nothing brings it back.
-                signed = training_runs.signed AND EXCLUDED.signed,
+                signed = careers.signed AND EXCLUDED.signed,
                 updated_at = NOW()
-            WHERE training_runs.account_id = EXCLUDED.account_id
-              AND NOT (training_runs.status = 'completed' AND EXCLUDED.status <> 'completed')
+            WHERE careers.account_id = EXCLUDED.account_id
+              AND NOT (careers.status = 'completed' AND EXCLUDED.status <> 'completed')
             "#,
         )
         .bind(run_id)
         .bind(&account_id)
-        .bind(req.trained_chara_id)
-        .bind(req.card_id)
-        .bind(req.scenario_id)
         .bind(&region)
         .bind(req_mode_str)
         .bind(&status)
+        .bind(req.scenario_id)
+        .bind(req.card_id)
+        .bind(req.trained_chara_id)
+        .bind(req.started_at)
+        .bind(completed_at)
         .bind(has_turn_log)
-        .bind(turn_count)
-        .bind(last_turn)
-        .bind(&saved_turns)
-        .bind(&r2_key)
-        .bind(&r2_prefix)
-        .bind(&r2_turns_prefix)
-        .bind(r2_size_bytes)
-        .bind(req.rank_score)
+        .bind(turn_count_i16)
+        .bind(last_turn_i16)
+        .bind(rank_score_i32)
         .bind(req.luck_score)
-        .bind(&req.final_stats)
-        .bind(&req.deck)
-        .bind(&deck_card_ids)
-        .bind(&deck_limit_breaks)
         .bind(stats.speed)
         .bind(stats.stamina)
         .bind(stats.power)
         .bind(stats.guts)
         .bind(stats.wit)
-        .bind(stats.total)
-        .bind(blue_stars)
-        .bind(pink_stars)
+        .bind(&deck_card_ids)
+        .bind(&deck_limit_breaks)
         .bind(talent_level)
         .bind(&final_skill_ids)
-        .bind(&req.parents)
-        .bind(&req.sparks)
-        .bind(&req.summary_metrics)
-        .bind(compaction_due)
-        .bind(next_rollup_counted)
-        .bind(req.started_at)
-        .bind(completed_at)
+        .bind(metrics.fans)
+        .bind(metrics.races_run)
+        .bind(metrics.unspent_sp)
+        .bind(&sparks_cols.blue_type)
+        .bind(sparks_cols.blue_stars)
+        .bind(&sparks_cols.pink_type)
+        .bind(sparks_cols.pink_stars)
+        .bind(sparks_cols.green_stars)
+        .bind(sparks_cols.white_count)
+        .bind(sparks_cols.sparks_3star)
+        .bind(&sparks_cols.factor_ids)
+        .bind(&sparks_cols.factor_levels)
+        .bind(&extra)
         .bind(req.is_signed)
+        .bind(file_format)
+        .bind(file_month)
+        .bind(file_bytes)
+        .bind(has_final_stats)
+        .bind(has_deck)
+        .bind(has_sparks)
+        .bind(has_summary_metrics)
         .execute(&mut *tx)
         .await?
         .rows_affected();
 
-        // Zero rows means another account owns the run (an error) or it was completed meanwhile (ignored).
         if written == 0 {
             if let Some(ex) = fetchExistingRunState(&mut *tx, &account_id, run_id).await? {
                 tx.commit().await?;
@@ -2935,6 +3643,29 @@ pub async fn ingestTrainingRun(
             }
             return Err(runOwnedByAnotherAccount());
         }
+
+        sqlx::query(
+            r#"
+            INSERT INTO career_checks (
+                run_id, saved_turns, pack_due, rollup_counted
+            ) VALUES (
+                $1, $2, $3, $4
+            )
+            ON CONFLICT (run_id) DO UPDATE SET
+                saved_turns = CASE
+                    WHEN cardinality(EXCLUDED.saved_turns) > 0 THEN EXCLUDED.saved_turns
+                    ELSE career_checks.saved_turns
+                END,
+                pack_due = COALESCE(EXCLUDED.pack_due, career_checks.pack_due),
+                rollup_counted = career_checks.rollup_counted OR EXCLUDED.rollup_counted
+            "#,
+        )
+        .bind(run_id)
+        .bind(&saved_turns)
+        .bind(pack_due)
+        .bind(next_rollup_counted)
+        .execute(&mut *tx)
+        .await?;
 
         if should_count_rollup {
             incrementRunRollup(
@@ -2947,8 +3678,8 @@ pub async fn ingestTrainingRun(
                     rank_score: req.rank_score,
                     luck_score: req.luck_score,
                     sparks_3star_count: req.sparks_3star_count,
-                    blue_stars,
-                    pink_stars,
+                    blue_stars: sparks_cols.blue_stars,
+                    pink_stars: sparks_cols.pink_stars,
                     completed_at,
                 },
             )
@@ -2982,7 +3713,7 @@ pub async fn ingestTrainingRun(
     if matches!(outcome, TrainingRunDbOutcome::Written { .. }) {
         let log =
             if is_local_archive && req.run_mode == RunMode::Manual && !uploaded_turns.is_empty() {
-                let build = (req.card_id, deck_card_ids.as_slice());
+                let build = (req.card_id, run_check_deck_ids.as_slice());
                 run_check::noteArchiveTurns(
                     db,
                     run_id,
@@ -3011,7 +3742,7 @@ pub async fn ingestTrainingRun(
                 .map(|stats: [i16; 5]| stats.map(i32::from)),
                 rating: req.rank_score,
                 card_id: req.card_id,
-                deck: deck_card_ids,
+                deck: run_check_deck_ids,
             };
             if is_local_archive {
                 run_check::noteArchiveResult(db, run_id, log, &result).await;
@@ -3031,9 +3762,9 @@ pub async fn ingestTrainingRun(
             deleted: 0,
             total: 1,
             id: Some(run_id),
-            r2_key: ex.r2_key,
-            r2_prefix: ex.r2_prefix,
-            r2_turns_prefix: ex.r2_turns_prefix,
+            r2_key: ex.r2Key(run_id),
+            r2_prefix: ex.folderPrefix(run_id),
+            r2_turns_prefix: ex.turnsPrefix(run_id),
         }),
         TrainingRunDbOutcome::Written { is_new_row } => Ok(CompanionIngestResponse {
             status: "ok",
@@ -3247,17 +3978,10 @@ async fn storeRaceSetup(
         None => (None, None),
     };
 
-    let packed = match replay_setup::packAndVerifySetup(setup_json, dict_bytes.as_deref()) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::error!(
-                %replay_id,
-                error = %err,
-                "Compressed setup verification failed; skipping race_setups insert"
-            );
-            return Ok(());
-        }
-    };
+    let packed = replay_setup::packAndVerifySetup(setup_json, dict_bytes.as_deref()).map_err(|err| {
+        tracing::error!(%replay_id, error = %err, "Compressed setup verification failed");
+        AppError::Internal(format!("Compressed race setup verification failed: {err}"))
+    })?;
 
     sqlx::query(
         r#"
@@ -3313,7 +4037,7 @@ pub async fn ingestRaceReplay(
     let sent_id = req.replay_id.unwrap_or_else(Uuid::new_v4);
     let own_id = race_check::ownReplayId(sent_id, &account_id);
     let existing: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
-        "SELECT replay_id, account_id, r2_key FROM race_replays WHERE replay_id IN ($1, $2)",
+        "SELECT replay_id, account_id, recording_key FROM races WHERE replay_id IN ($1, $2)",
     )
     .bind(sent_id)
     .bind(own_id)
@@ -3422,6 +4146,16 @@ pub async fn ingestRaceReplay(
         (None, None, "setup_only", ReplayRecordingTarget::None)
     };
 
+    let race_summary = extractRaceSummary(
+        &req.summary,
+        req.cm_id,
+        round_no,
+        race_num,
+        room_id,
+        course_id,
+        random_seed,
+    );
+
     let db_result: Result<u64> = async {
         let mut tx = db.begin().await?;
         lockAccountIngest(&mut tx, &account_id).await?;
@@ -3429,14 +4163,25 @@ pub async fn ingestRaceReplay(
         let normalized_race_kind =
             normalizeReplayRaceKind(&req.race_kind, req.race_id, req.cm_id);
 
-        let inserted = match sqlx::query(
+        let inserted = sqlx::query(
             r#"
-            INSERT INTO race_replays (
+            INSERT INTO races (
                 replay_id, account_id, race_kind, race_id, cm_id,
                 round_no, race_num, room_id, course_id, random_seed,
-                setup_json, sim_status, r2_key, r2_size_bytes,
-                summary, visibility, redact_trainer, recorded_at, signed
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'private', FALSE, $16, $17)
+                recorded_at, created_at, updated_at,
+                has_overview, overview_due, own_gates, extra,
+                sim_status, signed, race_confirmed,
+                recording_key, recording_bytes,
+                visibility, redact_trainer, auto_shared, sharing_decided
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9, $10,
+                $11, NOW(), NOW(),
+                FALSE, '-infinity'::timestamptz, $12, $13,
+                $14, $15, FALSE,
+                $16, $17,
+                'private', FALSE, FALSE, FALSE
+            )
             ON CONFLICT (replay_id) DO NOTHING
             "#,
         )
@@ -3450,47 +4195,16 @@ pub async fn ingestRaceReplay(
         .bind(room_id)
         .bind(course_id)
         .bind(random_seed)
-        .bind(&setup_json)
+        .bind(recorded_at)
+        .bind(&race_summary.own_gates)
+        .bind(&race_summary.extra)
         .bind(sim_status)
+        .bind(req.is_signed)
         .bind(&r2_key)
         .bind(size)
-        .bind(&req.summary)
-        .bind(recorded_at)
-        .bind(req.is_signed)
         .execute(&mut *tx)
-        .await
-        {
-            Ok(res) => res.rows_affected(),
-            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-                let fallback_key = r2_key.as_deref().ok_or_else(|| {
-                    AppError::ServiceUnavailable(
-                        "Database migration pending for setup-only race replays".into(),
-                    )
-                })?;
-                sqlx::query(
-                    r#"
-                    INSERT INTO race_replays (
-                        replay_id, account_id, race_kind, race_id, cm_id,
-                        r2_key, r2_size_bytes, summary, visibility, redact_trainer, recorded_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'private', FALSE, $9)
-                    ON CONFLICT (replay_id) DO NOTHING
-                    "#,
-                )
-                .bind(replay_id)
-                .bind(&account_id)
-                .bind(normalized_race_kind)
-                .bind(req.race_id)
-                .bind(req.cm_id)
-                .bind(fallback_key)
-                .bind(size)
-                .bind(&req.summary)
-                .bind(recorded_at)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
-            }
-            Err(err) => return Err(err.into()),
-        };
+        .await?
+        .rows_affected();
 
         if inserted > 0 {
             storeRaceSetup(&mut tx, replay_id, &setup_json).await?;
@@ -3510,7 +4224,7 @@ pub async fn ingestRaceReplay(
     };
     if inserted == 0 {
         let owner: Option<String> =
-            sqlx::query_scalar("SELECT account_id FROM race_replays WHERE replay_id = $1")
+            sqlx::query_scalar("SELECT account_id FROM races WHERE replay_id = $1")
                 .bind(replay_id)
                 .fetch_optional(db)
                 .await?;
@@ -4919,5 +5633,179 @@ mod tests {
         gapped.extend(41..=72);
         let (saved, count, last) = resolveTurnCounts(&[], 0, 0, &gapped, 0, 72);
         assert_eq!((saved.len(), count, last), (62, 62, 72));
+    }
+
+    #[test]
+    fn normalizesAndRebuildsCareerStatsDeckSparksAndSummaryMetrics() {
+        let std_stats = serde_json::json!({
+            "speed": 1200, "stamina": 850, "power": 1100, "guts": 500, "wit": 950
+        });
+        let (stats, extra_stats) = extractCareerFinalStats(&std_stats);
+        assert_eq!(extra_stats, None);
+        assert_eq!(
+            rebuildFinalStats(
+                stats.speed,
+                stats.stamina,
+                stats.power,
+                stats.guts,
+                stats.wit,
+                None
+            ),
+            std_stats
+        );
+
+        let wiz_stats = serde_json::json!({ "speed": 1200, "wiz": 900 });
+        let (stats, extra_stats) = extractCareerFinalStats(&wiz_stats);
+        assert_eq!(stats.wit, Some(900));
+        let extra = buildCareerExtra(extra_stats, None, None);
+        assert_eq!(
+            rebuildFinalStats(
+                stats.speed,
+                stats.stamina,
+                stats.power,
+                stats.guts,
+                stats.wit,
+                extra.as_ref()
+            ),
+            wiz_stats
+        );
+
+        let legacy_deck = serde_json::json!([
+            { "id": 30001, "lb": 4 },
+            { "support_card_id": 30002 }
+        ]);
+        let (deck_ids, extra_deck) = extractCareerDeck(&legacy_deck);
+        assert_eq!(deck_ids, vec![30001, 30002]);
+        let extra = buildCareerExtra(None, extra_deck, None);
+        assert_eq!(rebuildDeck(&deck_ids, extra.as_ref()), legacy_deck);
+
+        let sparks_val = serde_json::json!({
+            "blue_stat": "speed",
+            "blue_stars": 3,
+            "pink_type": "mile",
+            "pink_stars": 2,
+            "green_stars": 1,
+            "white_count": 5,
+            "total_3star_count": 2,
+            "factors": [{ "factor_id": 103, "level": 3 }]
+        });
+        let (sparks_cols, extra_sparks) = extractCareerSparks(&sparks_val);
+        assert_eq!(extra_sparks, None);
+        assert_eq!(rebuildSparks(&sparks_cols, None), sparks_val);
+
+        let extra_sparks_val = serde_json::json!({
+            "blue_stat": "stamina",
+            "blue_stars": 2,
+            "white_3star_count": 1
+        });
+        let (sparks_cols2, extra_sparks2) = extractCareerSparks(&extra_sparks_val);
+        let extra2 = buildCareerExtra(None, None, extra_sparks2);
+        assert_eq!(
+            rebuildSparks(&sparks_cols2, extra2.as_ref()),
+            extra_sparks_val
+        );
+
+        let metrics = extractSummaryMetricsColumns(&serde_json::json!({
+            "fans": 325000,
+            "total_races": 14,
+            "skill_points": 610
+        }));
+        assert_eq!(metrics.fans, Some(325000));
+        assert_eq!(metrics.races_run, Some(14));
+        assert_eq!(metrics.unspent_sp, Some(610));
+
+        let empty_metrics = extractSummaryMetricsColumns(&serde_json::json!({}));
+        assert_eq!(empty_metrics, NormalizedSummaryMetrics::default());
+    }
+
+    #[test]
+    fn normalizesRaceSummaryWithOwnGatesExtraAndOmitKeys() {
+        let summary = serde_json::json!({
+            "round_no": 2,
+            "race_num": 5,
+            "room_id": 555,
+            "course_id": "invalid_string",
+            "random_seed": 4242,
+            "own_gates": [2, 5],
+            "race_instance_id": 600027
+        });
+        let normalized = extractRaceSummary(
+            &summary,
+            Some(24),
+            Some(2),
+            Some(5),
+            Some(555),
+            Some(10301),
+            Some(4242),
+        );
+        assert_eq!(normalized.own_gates, Some(vec![2, 5]));
+        assert_eq!(
+            normalized.extra,
+            Some(serde_json::json!({
+                "summary": {
+                    "course_id": "invalid_string",
+                    "race_instance_id": 600027
+                },
+                "summary_omit": ["cm_id"]
+            }))
+        );
+
+        let clean = serde_json::json!({
+            "cm_id": 24,
+            "round_no": 2,
+            "race_num": 5,
+            "room_id": 555,
+            "course_id": 10301,
+            "random_seed": 4242,
+            "own_gates": [1, 4, 7]
+        });
+        let clean_norm = extractRaceSummary(
+            &clean,
+            Some(24),
+            Some(2),
+            Some(5),
+            Some(555),
+            Some(10301),
+            Some(4242),
+        );
+        assert_eq!(clean_norm.own_gates, Some(vec![1, 4, 7]));
+        assert_eq!(clean_norm.extra, None);
+    }
+
+    #[test]
+    fn mergesRunDocsPreservingCompletedStatusAndMetadata() {
+        let first = serde_json::json!({
+            "status": "in_progress",
+            "started_at": "2026-11-30T23:55:00Z",
+            "deck": [30028, 30061],
+            "parents": [{ "card_id": 100201 }],
+            "summary_metrics": { "career_static": { "ok": true }, "fans": 1000 }
+        });
+        let second = serde_json::json!({
+            "status": "completed",
+            "started_at": "2026-12-01T00:05:00Z",
+            "deck": [],
+            "parents": [],
+            "final_stats": { "speed": 1400 },
+            "summary_metrics": { "fans": 50000 }
+        });
+        let merged = mergeRunDoc(Some(first), second);
+        assert_eq!(merged["status"], "completed");
+        assert_eq!(merged["started_at"], "2026-11-30T23:55:00Z");
+        assert_eq!(merged["deck"], serde_json::json!([30028, 30061]));
+        assert_eq!(
+            merged["parents"],
+            serde_json::json!([{ "card_id": 100201 }])
+        );
+        assert_eq!(merged["final_stats"]["speed"], 1400);
+        assert_eq!(merged["summary_metrics"]["career_static"]["ok"], true);
+        assert_eq!(merged["summary_metrics"]["fans"], 50000);
+
+        let late_in_progress = serde_json::json!({
+            "status": "in_progress",
+            "final_stats": { "speed": 100 }
+        });
+        let after_late = mergeRunDoc(Some(merged.clone()), late_in_progress);
+        assert_eq!(after_late, merged);
     }
 }

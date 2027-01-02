@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::RunResult;
 use crate::{
-    ingest::companion::{extractTurnItemsFromTurnLog, runJsonlKey, runPackingJsonlKey, runTurnKey},
+    ingest::companion::{
+        extractTurnItemsFromTurnLog, runFolderPrefix, runJsonlKey, runLogZstKey,
+        runPackingJsonlKey, runTurnKey, runTurnsPrefix,
+    },
     r2::{decompressBytes, R2Client},
-    types::companion::TrainingTurnInput,
+    types::companion::{RunMode, TrainingTurnInput},
     workdir::{parseJsonlBytes, WorkDir},
 };
 
@@ -17,37 +20,56 @@ use crate::{
 pub struct StoredRun {
     pub run_id: Uuid,
     pub scenario_id: i32,
+    account_id: String,
+    run_mode: String,
     card_id: Option<i32>,
-    rank_score: Option<i64>,
+    rank_score: Option<i32>,
     deck_card_ids: Vec<i32>,
     stats: Option<Vec<i32>>,
     saved_turns: Vec<i16>,
-    last_turn: Option<i32>,
-    r2_prefix: Option<String>,
-    r2_log_key: Option<String>,
-    r2_turns_prefix: Option<String>,
+    last_turn: Option<i16>,
+    file_format: i16,
+    file_month: Option<NaiveDate>,
 }
 
 impl StoredRun {
     pub fn result(&self) -> RunResult {
         RunResult {
             stats: self.stats.clone().and_then(|stats| stats.try_into().ok()),
-            rating: self.rank_score,
+            rating: self.rank_score.map(i64::from),
             card_id: self.card_id,
             deck: self.deck_card_ids.clone(),
         }
+    }
+
+    fn folderPrefix(&self) -> Option<String> {
+        let month = self.file_month?;
+        let mode = if self.run_mode == "independent" {
+            RunMode::Independent
+        } else {
+            RunMode::Manual
+        };
+        Some(runFolderPrefix(
+            &self.account_id,
+            mode,
+            &month.format("%Y-%m").to_string(),
+            self.run_id,
+        ))
     }
 }
 
 pub async fn newestRuns(db: &PgPool, count: i64) -> Result<Vec<StoredRun>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT run_id, scenario_id, card_id, rank_score, deck_card_ids, saved_turns, last_turn, \
-                r2_prefix, r2_log_key, r2_turns_prefix, \
-                CASE WHEN total_stats IS NOT NULL \
-                     THEN ARRAY[speed, stamina, power, guts, wit]::int[] END AS stats \
-         FROM training_runs \
-         WHERE run_mode = 'manual' AND status = 'completed' AND has_turn_log \
-         ORDER BY created_at DESC \
+        "SELECT c.run_id, c.scenario_id, c.account_id, c.run_mode, c.card_id, c.rank_score, \
+                c.deck_card_ids, COALESCE(cc.saved_turns, '{}') AS saved_turns, c.last_turn, \
+                c.file_format, c.file_month, \
+                CASE WHEN c.speed IS NOT NULL AND c.stamina IS NOT NULL AND c.power IS NOT NULL \
+                          AND c.guts IS NOT NULL AND c.wit IS NOT NULL \
+                     THEN ARRAY[c.speed, c.stamina, c.power, c.guts, c.wit]::int[] END AS stats \
+         FROM careers c \
+         LEFT JOIN career_checks cc ON cc.run_id = c.run_id \
+         WHERE c.run_mode = 'manual' AND c.status = 'completed' AND c.has_turn_log \
+         ORDER BY c.created_at DESC \
          LIMIT $1",
     )
     .bind(count)
@@ -63,24 +85,45 @@ pub async fn readTurns(
     let mut by_turn: BTreeMap<i32, (Option<DateTime<Utc>>, usize, TrainingTurnInput)> =
         BTreeMap::new();
     let mut has_r2_log = false;
+    let prefix = run.folderPrefix();
 
-    if let Some(key) = &run.r2_log_key {
-        if let Some(log) = readJson(r2, key).await? {
-            has_r2_log = true;
-            let turns_val = log
-                .get("turns")
-                .or_else(|| log.get("turn_log"))
-                .unwrap_or(&log);
-            for entry in extractTurnItemsFromTurnLog(turns_val) {
-                insertTurn(&mut by_turn, 0, unwrapPayload(entry));
+    if let Some(prefix) = prefix.as_deref() {
+        let log_key = if run.file_format == 1 {
+            Some(runLogZstKey(prefix))
+        } else {
+            None
+        };
+        if let Some(key) = log_key {
+            if let Some(log) = readJson(r2, &key).await? {
+                has_r2_log = true;
+                let turns_val = log
+                    .get("turns")
+                    .or_else(|| log.get("turn_log"))
+                    .unwrap_or(&log);
+                for entry in extractTurnItemsFromTurnLog(turns_val) {
+                    insertTurn(&mut by_turn, 0, unwrapPayload(entry));
+                }
             }
         }
-    }
 
-    if !has_r2_log {
-        if let Some(prefix) = &run.r2_turns_prefix {
+        if !has_r2_log {
+            let legacy_gz = format!("{prefix}/log.json.gz");
+            if let Some(log) = readJson(r2, &legacy_gz).await? {
+                has_r2_log = true;
+                let turns_val = log
+                    .get("turns")
+                    .or_else(|| log.get("turn_log"))
+                    .unwrap_or(&log);
+                for entry in extractTurnItemsFromTurnLog(turns_val) {
+                    insertTurn(&mut by_turn, 0, unwrapPayload(entry));
+                }
+            }
+        }
+
+        if !has_r2_log {
+            let turns_prefix = runTurnsPrefix(prefix);
             let saved: Vec<i32> = if run.saved_turns.is_empty() {
-                (1..=run.last_turn.unwrap_or(0)).collect()
+                (1..=i32::from(run.last_turn.unwrap_or(0))).collect()
             } else {
                 run.saved_turns
                     .iter()
@@ -88,27 +131,27 @@ pub async fn readTurns(
                     .collect()
             };
             for turn in saved {
-                if let Some(document) = readJson(r2, &runTurnKey(prefix, turn)).await? {
+                if let Some(document) = readJson(r2, &runTurnKey(&turns_prefix, turn)).await? {
                     for entry in extractTurnItemsFromTurnLog(&Value::Array(vec![document])) {
                         insertTurn(&mut by_turn, 1, unwrapPayload(entry));
                     }
                 }
             }
         }
-    }
 
-    if let (Some(wd), Some(prefix)) = (work_dir.filter(|w| w.isConfigured()), &run.r2_prefix) {
-        for (rank, key) in [
-            (2usize, runPackingJsonlKey(prefix)),
-            (3usize, runJsonlKey(prefix)),
-        ] {
-            if let Some(raw) = wd.readBytes("runs", &key).await? {
-                for line in parseJsonlBytes(&raw) {
-                    let Some(td) = line.get("turn_doc") else {
-                        continue;
-                    };
-                    for entry in extractTurnItemsFromTurnLog(&Value::Array(vec![td.clone()])) {
-                        insertTurn(&mut by_turn, rank, unwrapPayload(entry));
+        if let Some(wd) = work_dir.filter(|w| w.isConfigured()) {
+            for (rank, key) in [
+                (2usize, runPackingJsonlKey(prefix)),
+                (3usize, runJsonlKey(prefix)),
+            ] {
+                if let Some(raw) = wd.readBytes("runs", &key).await? {
+                    for line in parseJsonlBytes(&raw) {
+                        let Some(td) = line.get("turn_doc") else {
+                            continue;
+                        };
+                        for entry in extractTurnItemsFromTurnLog(&Value::Array(vec![td.clone()])) {
+                            insertTurn(&mut by_turn, rank, unwrapPayload(entry));
+                        }
                     }
                 }
             }
@@ -120,7 +163,7 @@ pub async fn readTurns(
 
 pub async fn rememberPrints(db: &PgPool, run_id: Uuid, prints: &[i32]) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE training_runs SET log_prints = $2 WHERE run_id = $1 AND log_prints IS NULL",
+        "UPDATE career_checks SET log_prints = $2 WHERE run_id = $1 AND log_prints IS NULL",
     )
     .bind(run_id)
     .bind(prints)
@@ -264,15 +307,16 @@ mod tests {
         let run_zst = StoredRun {
             run_id,
             scenario_id: 5,
+            account_id: "12345".into(),
+            run_mode: "manual".into(),
             card_id: None,
             rank_score: None,
             deck_card_ids: Vec::new(),
             stats: None,
             saved_turns: vec![1, 2, 3],
             last_turn: Some(3),
-            r2_prefix: Some(prefix.clone()),
-            r2_log_key: Some(zst_key),
-            r2_turns_prefix: None,
+            file_format: 1,
+            file_month: NaiveDate::from_ymd_opt(2026, 12, 1),
         };
         let merged = readTurns(&r2, Some(&work_dir), &run_zst).await.unwrap();
         assert_eq!(merged.len(), 3);
@@ -281,8 +325,7 @@ mod tests {
         assert_eq!(merged[2].payload["speed"], 130);
 
         let run_gz = StoredRun {
-            r2_log_key: Some(gz_key),
-            r2_prefix: None,
+            file_format: 0,
             ..run_zst
         };
         let from_gz = readTurns(&r2, None, &run_gz).await.unwrap();

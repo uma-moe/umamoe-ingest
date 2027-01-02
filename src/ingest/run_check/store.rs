@@ -8,7 +8,10 @@ use crate::types::companion::TrainingTurnInput;
 /// `None` if the log cannot be read. The upload then works as before, only without a check.
 pub async fn load(db: &PgPool, account_id: &str, run_id: Uuid) -> Option<RunLog> {
     let log = sqlx::query_scalar::<_, Option<Json<RunLog>>>(
-        "SELECT log_check FROM training_runs WHERE run_id = $1 AND account_id = $2",
+        "SELECT cc.log_check \
+         FROM careers c \
+         JOIN career_checks cc ON cc.run_id = c.run_id \
+         WHERE c.run_id = $1 AND c.account_id = $2",
     )
     .bind(run_id)
     .bind(account_id)
@@ -79,7 +82,7 @@ pub async fn noteArchiveTurns(
 }
 
 async fn storeLog(db: &PgPool, run_id: Uuid, log: &RunLog) {
-    let stored = sqlx::query("UPDATE training_runs SET log_check = $2 WHERE run_id = $1")
+    let stored = sqlx::query("UPDATE career_checks SET log_check = $2 WHERE run_id = $1")
         .bind(run_id)
         .bind(Json(log))
         .execute(db)
@@ -125,8 +128,15 @@ async fn storeVerdict(
     let verdict = super::verdict(&findings);
     tracing::info!(%run_id, ?verdict, ?findings, "checked a run");
     sqlx::query(
-        "UPDATE training_runs SET log_verdict = $2, log_findings = $3, log_prints = $4 \
-         WHERE run_id = $1",
+        "WITH updated_career AS ( \
+             UPDATE careers SET log_verdict = $2, log_findings = $3 \
+             WHERE run_id = $1 \
+             RETURNING run_id \
+         ) \
+         UPDATE career_checks \
+         SET log_prints = $4 \
+         FROM updated_career \
+         WHERE career_checks.run_id = updated_career.run_id",
     )
     .bind(run_id)
     .bind(verdict.asStr())
@@ -146,10 +156,11 @@ async fn isCopy(db: &PgPool, run_id: Uuid, prints: &[i32]) -> Result<bool, sqlx:
         "SELECT EXISTS ( \
              SELECT 1 FROM unnest($1) print \
              CROSS JOIN LATERAL ( \
-                 SELECT run_id, created_at FROM training_runs \
-                 WHERE log_prints OPERATOR(pg_catalog.@>) ARRAY[print] OFFSET 0 \
-             ) earlier \
-             WHERE earlier.created_at < (SELECT created_at FROM training_runs WHERE run_id = $2) \
+                 SELECT cc.run_id FROM career_checks cc \
+                 WHERE cc.log_prints OPERATOR(pg_catalog.@>) ARRAY[print] OFFSET 0 \
+             ) hit \
+             JOIN careers earlier ON earlier.run_id = hit.run_id \
+             WHERE earlier.created_at < (SELECT created_at FROM careers WHERE run_id = $2) \
              GROUP BY earlier.run_id \
              HAVING count(DISTINCT print) >= $3 \
          )",

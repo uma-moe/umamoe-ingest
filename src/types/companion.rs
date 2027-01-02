@@ -668,6 +668,32 @@ pub struct NormalizedFinalStats {
     pub total: Option<i32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NormalizedCareerSparks {
+    pub blue_type: Option<String>,
+    pub blue_stars: Option<i16>,
+    pub pink_type: Option<String>,
+    pub pink_stars: Option<i16>,
+    pub green_stars: Option<i16>,
+    pub white_count: Option<i16>,
+    pub sparks_3star: Option<i16>,
+    pub factor_ids: Option<Vec<i32>>,
+    pub factor_levels: Option<Vec<i16>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NormalizedSummaryMetrics {
+    pub fans: Option<i64>,
+    pub races_run: Option<i16>,
+    pub unspent_sp: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NormalizedRaceSummary {
+    pub own_gates: Option<Vec<i16>>,
+    pub extra: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RunRollupDelta<'a> {
     pub region: &'a str,

@@ -3,17 +3,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::ingest::companion::{
-    runFolderPrefix, runJsonlKey, runMetaKey, runPackingJsonlKey, runTurnKey, runTurnsPrefix,
+    firstOfMonthUtc, mergeRunDoc, rebuildDeck, rebuildFinalStats, rebuildSparks,
+    rebuildSummaryMetrics, runFolderPrefix, runJsonlKey, runLogZstKey, runMetaKey,
+    runPackingJsonlKey, runTurnKey, runTurnsPrefix,
 };
 use crate::r2::{decompressBytes, zstdBytes, R2Client, R2Error};
-use crate::types::companion::RunMode;
+use crate::types::companion::{NormalizedCareerSparks, RunMode};
 use crate::types::run_log::{
     ClaimedCareerLog, FetchedTurnObject, PackSourceError, TurnEntry, ARCHIVE_ZSTD_LEVEL,
     CAREER_COMPACTION_TASK_NAME, COMPACTION_FAILURE_MISSING_TURNS,
@@ -56,10 +58,12 @@ pub fn spawnIdleCareerSweepLoop(db: PgPool) -> tokio::task::JoinHandle<()> {
 }
 
 pub async fn markIdleCareersForPacking(db: &PgPool) -> Result<u64, sqlx::Error> {
-    let has_careers: bool = sqlx::query_scalar("SELECT to_regclass('careers') IS NOT NULL")
-        .fetch_one(db)
-        .await?;
-    if !has_careers {
+    let has_tables: bool = sqlx::query_scalar(
+        "SELECT to_regclass('careers') IS NOT NULL AND to_regclass('career_checks') IS NOT NULL",
+    )
+    .fetch_one(db)
+    .await?;
+    if !has_tables {
         return Ok(0);
     }
 
@@ -71,19 +75,19 @@ pub async fn markIdleCareersForPacking(db: &PgPool) -> Result<u64, sqlx::Error> 
     let res = if has_failures {
         sqlx::query(
             r#"
-            UPDATE training_runs tr
-            SET compaction_due = NOW()
+            UPDATE career_checks cc
+            SET pack_due = date_trunc('second', NOW())
             FROM careers c
-            WHERE c.run_id = tr.run_id
-              AND tr.status <> 'completed'
-              AND tr.has_turn_log = TRUE
-              AND tr.compaction_due IS NULL
+            WHERE c.run_id = cc.run_id
+              AND c.status <> 'completed'
+              AND c.has_turn_log = TRUE
+              AND cc.pack_due IS NULL
               AND c.file_format = 0
-              AND tr.updated_at < NOW() - INTERVAL '7 days'
+              AND c.updated_at < NOW() - INTERVAL '7 days'
               AND NOT EXISTS (
                   SELECT 1
                   FROM storage_copy_failures f
-                  WHERE f.name = $1 AND f.id = tr.run_id
+                  WHERE f.name = $1 AND f.id = cc.run_id
               )
             "#,
         )
@@ -93,15 +97,15 @@ pub async fn markIdleCareersForPacking(db: &PgPool) -> Result<u64, sqlx::Error> 
     } else {
         sqlx::query(
             r#"
-            UPDATE training_runs tr
-            SET compaction_due = NOW()
+            UPDATE career_checks cc
+            SET pack_due = date_trunc('second', NOW())
             FROM careers c
-            WHERE c.run_id = tr.run_id
-              AND tr.status <> 'completed'
-              AND tr.has_turn_log = TRUE
-              AND tr.compaction_due IS NULL
+            WHERE c.run_id = cc.run_id
+              AND c.status <> 'completed'
+              AND c.has_turn_log = TRUE
+              AND cc.pack_due IS NULL
               AND c.file_format = 0
-              AND tr.updated_at < NOW() - INTERVAL '7 days'
+              AND c.updated_at < NOW() - INTERVAL '7 days'
             "#,
         )
         .execute(db)
@@ -130,7 +134,7 @@ pub(crate) async fn packRound(
             let wait = Duration::from_secs(PACK_AFTER_RENAME_WAIT_SECS);
             if let Err(error) = packOne(&db, &r2, &work_dir, &log, wait).await {
                 tracing::warn!(%error, %run_id, "could not pack career log; retrying later");
-                let _ = markPackRetry(&db, run_id, log.compaction_due).await;
+                let _ = markPackRetry(&db, run_id, log.pack_due).await;
             }
         });
     }
@@ -142,10 +146,12 @@ pub(crate) async fn claimDueBatch(
     db: &PgPool,
     limit: i64,
 ) -> Result<Vec<ClaimedCareerLog>, sqlx::Error> {
-    let has_checks: bool = sqlx::query_scalar("SELECT to_regclass('career_checks') IS NOT NULL")
-        .fetch_one(db)
-        .await?;
-    if !has_checks {
+    let has_tables: bool = sqlx::query_scalar(
+        "SELECT to_regclass('careers') IS NOT NULL AND to_regclass('career_checks') IS NOT NULL",
+    )
+    .fetch_one(db)
+    .await?;
+    if !has_tables {
         return Ok(Vec::new());
     }
 
@@ -155,13 +161,13 @@ pub(crate) async fn claimDueBatch(
         WITH due AS (
             SELECT cc.run_id
             FROM career_checks cc
-            JOIN training_runs tr ON tr.run_id = cc.run_id
+            JOIN careers c ON c.run_id = cc.run_id
             WHERE cc.pack_due IS NOT NULL
               AND cc.pack_due <= NOW()
               AND (cc.packing_until IS NULL OR cc.packing_until < NOW())
-              AND tr.run_mode IN ('manual', 'independent')
+              AND c.run_mode IN ('manual', 'independent')
             ORDER BY
-                (tr.completed_at IS NOT NULL AND tr.completed_at > NOW() - INTERVAL '1 day') DESC,
+                (c.completed_at IS NOT NULL AND c.completed_at > NOW() - INTERVAL '1 day') DESC,
                 cc.pack_due ASC
             LIMIT $1
             FOR UPDATE OF cc SKIP LOCKED
@@ -171,40 +177,53 @@ pub(crate) async fn claimDueBatch(
             SET packing_until = NOW() + INTERVAL '5 minutes'
             FROM due
             WHERE cc.run_id = due.run_id
-            RETURNING cc.run_id, cc.pack_due
+            RETURNING cc.run_id, cc.saved_turns, cc.pack_due
         )
         SELECT
-            tr.run_id,
-            tr.account_id,
-            tr.region,
-            tr.scenario_id,
-            tr.run_mode,
-            tr.status,
-            tr.card_id,
-            tr.trained_chara_id,
-            tr.rank_score,
-            tr.luck_score,
-            tr.final_stats,
-            tr.deck,
-            tr.parents,
-            tr.sparks,
-            tr.summary_metrics,
-            COALESCE(tr.has_turn_log, FALSE) AS has_turn_log,
-            COALESCE(tr.turn_count, 0) AS turn_count,
-            tr.saved_turns,
-            tr.last_turn,
-            tr.r2_key,
-            tr.r2_prefix,
-            tr.r2_turns_prefix,
-            tr.r2_log_key,
-            tr.r2_archived_key,
-            tr.share_id,
-            tr.started_at,
-            tr.completed_at,
-            tr.created_at,
-            claimed.pack_due AS compaction_due
+            c.run_id,
+            c.account_id,
+            c.region,
+            c.scenario_id,
+            c.run_mode,
+            c.status,
+            c.card_id,
+            c.trained_chara_id,
+            c.has_turn_log,
+            c.turn_count,
+            c.last_turn,
+            c.rank_score,
+            c.luck_score,
+            c.speed,
+            c.stamina,
+            c.power,
+            c.guts,
+            c.wit,
+            c.deck_card_ids,
+            c.deck_limit_breaks,
+            c.talent_level,
+            c.fans,
+            c.races_run,
+            c.unspent_sp,
+            c.blue_type,
+            c.blue_stars,
+            c.pink_type,
+            c.pink_stars,
+            c.green_stars,
+            c.white_count,
+            c.sparks_3star,
+            c.factor_ids,
+            c.factor_levels,
+            c.extra,
+            claimed.saved_turns,
+            c.file_format,
+            c.file_month,
+            c.share_id,
+            c.started_at,
+            c.completed_at,
+            c.created_at,
+            claimed.pack_due
         FROM claimed
-        JOIN training_runs tr ON tr.run_id = claimed.run_id
+        JOIN careers c ON c.run_id = claimed.run_id
         "#,
     )
     .bind(limit)
@@ -220,17 +239,6 @@ pub(crate) async fn markPackRetry(
     claimed_due: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     let retry_at = Utc::now() + chrono::Duration::minutes(PACK_RETRY_DELAY_MINUTES);
-    let mut tx = db.begin().await?;
-    sqlx::query(
-        "UPDATE training_runs SET compaction_due = $3 \
-         WHERE run_id = $1 \
-           AND (compaction_due IS NULL OR compaction_due::timestamptz(0) = $2::timestamptz(0))",
-    )
-    .bind(run_id)
-    .bind(claimed_due)
-    .bind(retry_at)
-    .execute(&mut *tx)
-    .await?;
     sqlx::query(
         "UPDATE career_checks SET packing_until = NULL, pack_due = $3 \
          WHERE run_id = $1 \
@@ -239,9 +247,8 @@ pub(crate) async fn markPackRetry(
     .bind(run_id)
     .bind(claimed_due)
     .bind(retry_at)
-    .execute(&mut *tx)
+    .execute(db)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -252,20 +259,14 @@ pub(crate) async fn packOne(
     log: &ClaimedCareerLog,
     rename_wait: Duration,
 ) -> anyhow::Result<()> {
-    let prefix = log
-        .r2_prefix
-        .as_deref()
-        .map(|p| p.trim_end_matches('/').to_string())
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| {
-            let mode = if log.run_mode == "independent" {
-                RunMode::Independent
-            } else {
-                RunMode::Manual
-            };
-            let month = resolveFileMonth(log);
-            runFolderPrefix(&log.account_id, mode, &month, log.run_id)
-        });
+    let mode = if log.run_mode == "independent" {
+        RunMode::Independent
+    } else {
+        RunMode::Manual
+    };
+    let month_date = resolveFileMonthDate(log);
+    let month_str = month_date.format("%Y-%m").to_string();
+    let prefix = runFolderPrefix(&log.account_id, mode, &month_str, log.run_id);
     let jsonl_key = runJsonlKey(&prefix);
     let packing_key = runPackingJsonlKey(&prefix);
 
@@ -318,7 +319,7 @@ pub(crate) async fn packOne(
         return Ok(());
     }
 
-    let key = resolveLogZstKey(log);
+    let key = runLogZstKey(&prefix);
     let run_doc = resolveRunDoc(log, latest_run_doc, sorted_turns.len());
     let merged_doc = json!({
         "v": 3,
@@ -332,45 +333,22 @@ pub(crate) async fn packOne(
         "run": run_doc,
     });
     let packed_size = uploadAndVerifyCareerLog(r2, &key, &merged_doc).await?;
+    let packed_bytes = i32::try_from(packed_size.clamp(0, i64::from(i32::MAX))).ok();
 
     let mut tx = db.begin().await?;
-    let updated = if log.run_mode == "independent" {
-        sqlx::query(
-            "UPDATE training_runs \
-             SET r2_key = $2, \
-                 r2_size_bytes = $3, \
-                 compaction_due = CASE \
-                     WHEN compaction_due::timestamptz(0) IS DISTINCT FROM $4::timestamptz(0) \
-                     THEN compaction_due \
-                 END \
-             WHERE run_id = $1",
-        )
-        .bind(log.run_id)
-        .bind(&key)
-        .bind(packed_size)
-        .bind(log.compaction_due)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-    } else {
-        sqlx::query(
-            "UPDATE training_runs \
-             SET r2_log_key = $2, \
-                 r2_size_bytes = $3, \
-                 compaction_due = CASE \
-                     WHEN compaction_due::timestamptz(0) IS DISTINCT FROM $4::timestamptz(0) \
-                     THEN compaction_due \
-                 END \
-             WHERE run_id = $1",
-        )
-        .bind(log.run_id)
-        .bind(&key)
-        .bind(packed_size)
-        .bind(log.compaction_due)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-    };
+    let updated = sqlx::query(
+        "UPDATE careers \
+         SET file_format = 1, \
+             file_month = COALESCE(file_month, $2), \
+             file_bytes = COALESCE($3, file_bytes) \
+         WHERE run_id = $1",
+    )
+    .bind(log.run_id)
+    .bind(month_date)
+    .bind(packed_bytes)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
 
     sqlx::query(
         "UPDATE career_checks \
@@ -382,7 +360,7 @@ pub(crate) async fn packOne(
          WHERE run_id = $1",
     )
     .bind(log.run_id)
-    .bind(log.compaction_due)
+    .bind(log.pack_due)
     .execute(&mut *tx)
     .await?;
 
@@ -411,57 +389,42 @@ async fn collectCareerSources(
     let mut turns_map: BTreeMap<i32, TurnEntry> = BTreeMap::new();
     let mut latest_run_doc: Option<Value> = None;
 
-    let existing_log_key = log.r2_log_key.as_deref().or_else(|| {
-        log.r2_key
-            .as_deref()
-            .filter(|k| k.ends_with("/log.json.zst") || k.ends_with("/log.json.gz"))
-    });
-    if let Some(key) = existing_log_key {
-        if let Some(val) = fetchR2JsonVerified(r2, r2.runsBucket(), key).await? {
-            if let Some(run_obj) = val.get("run").filter(|v| v.is_object()) {
-                latest_run_doc = Some(run_obj.clone());
-            }
-            collectTurnsFromValue(log, &val, 0, &mut turns_map);
+    let zst_key = runLogZstKey(prefix);
+    let mut loaded_zst = false;
+    if let Some(val) = fetchR2JsonVerified(r2, r2.runsBucket(), &zst_key).await? {
+        loaded_zst = true;
+        if let Some(run_obj) = val.get("run").filter(|v| v.is_object()) {
+            latest_run_doc = Some(mergeRunDoc(latest_run_doc, run_obj.clone()));
         }
+        collectTurnsFromValue(log, &val, 0, &mut turns_map);
     }
 
-    if let Some(archive_key) = log.r2_archived_key.as_deref() {
-        if let Some(text) = fetchR2TextVerified(r2, r2.runsBucket(), archive_key).await? {
-            if let Some(entry) = extractRunFromArchiveJsonl(&text, log.run_id) {
-                if let Some(run_obj) = entry.get("run").filter(|v| v.is_object()) {
-                    latest_run_doc = Some(run_obj.clone());
-                } else if looksLikeRunDoc(&entry) {
-                    latest_run_doc = Some(entry.clone());
-                }
-                collectTurnsFromValue(log, &entry, 1, &mut turns_map);
+    if !loaded_zst && log.file_format == 0 {
+        let legacy_gz_key = format!("{prefix}/log.json.gz");
+        if let Some(val) = fetchR2JsonVerified(r2, r2.runsBucket(), &legacy_gz_key).await? {
+            if let Some(run_obj) = val.get("run").filter(|v| v.is_object()) {
+                latest_run_doc = Some(mergeRunDoc(latest_run_doc, run_obj.clone()));
             }
+            collectTurnsFromValue(log, &val, 1, &mut turns_map);
         }
     }
 
     let meta_key = runMetaKey(prefix);
     if log.run_mode == "manual" {
-        if let Some(turns_prefix) = log.r2_turns_prefix.as_deref() {
-            fetchTurnsUnderPrefix(r2, log, turns_prefix, &mut turns_map).await?;
-        }
+        let turns_prefix = runTurnsPrefix(prefix);
+        fetchTurnsUnderPrefix(r2, log, &turns_prefix, &mut turns_map).await?;
 
         if let Some(meta_val) = fetchR2JsonVerified(r2, r2.runsBucket(), &meta_key).await? {
             if meta_val.is_object() {
-                latest_run_doc = Some(meta_val);
+                latest_run_doc = Some(mergeRunDoc(latest_run_doc, meta_val));
             }
         }
-    }
-
-    if let Some(raw_key) = log.r2_key.as_deref() {
-        let already_loaded =
-            existing_log_key == Some(raw_key) || (log.run_mode == "manual" && raw_key == meta_key);
-        if !already_loaded {
-            if let Some(val) = fetchR2JsonVerified(r2, r2.runsBucket(), raw_key).await? {
-                if let Some(run_obj) = val.get("run").filter(|v| v.is_object()) {
-                    latest_run_doc = Some(run_obj.clone());
-                } else if looksLikeRunDoc(&val) {
-                    latest_run_doc = Some(val.clone());
-                }
-                collectTurnsFromValue(log, &val, 3, &mut turns_map);
+    } else if latest_run_doc.is_none() {
+        if let Some(meta_val) = fetchR2JsonVerified(r2, r2.runsBucket(), &meta_key).await? {
+            if let Some(run_obj) = meta_val.get("run").filter(|v| v.is_object()) {
+                latest_run_doc = Some(mergeRunDoc(latest_run_doc, run_obj.clone()));
+            } else if looksLikeRunDoc(&meta_val) {
+                latest_run_doc = Some(mergeRunDoc(latest_run_doc, meta_val));
             }
         }
     }
@@ -469,10 +432,11 @@ async fn collectCareerSources(
     if let Some(share_id) = log.share_id.as_deref() {
         let share_key = format!("runs/{share_id}.json.gz");
         if let Some(share_val) = fetchR2JsonVerified(r2, r2.sharesBucket(), &share_key).await? {
-            if latest_run_doc.is_none() {
-                if let Some(run_obj) = share_val.get("run").filter(|v| v.is_object()) {
-                    latest_run_doc = Some(run_obj.clone());
-                }
+            if let Some(run_obj) = share_val.get("run").filter(|v| v.is_object()) {
+                latest_run_doc = Some(match latest_run_doc {
+                    Some(existing) => mergeRunDoc(Some(run_obj.clone()), existing),
+                    None => run_obj.clone(),
+                });
             }
             if let Some(turn_log) = share_val.get("turn_log") {
                 collectTurnsFromValue(log, turn_log, 4, &mut turns_map);
@@ -491,19 +455,10 @@ async fn collectCareerSources(
                     collectTurnsFromValue(log, td, 5, &mut turns_map);
                 }
                 if let Some(rd) = line.get("run_doc").filter(|v| v.is_object()) {
-                    latest_run_doc = Some(rd.clone());
+                    latest_run_doc = Some(mergeRunDoc(latest_run_doc, rd.clone()));
                 }
             }
         }
-    }
-
-    if log.run_mode == "manual"
-        && log.r2_turns_prefix.is_none()
-        && turns_map.is_empty()
-        && claimsTurnLog(log)
-    {
-        let fallback_turns_prefix = runTurnsPrefix(prefix);
-        fetchTurnsUnderPrefix(r2, log, &fallback_turns_prefix, &mut turns_map).await?;
     }
 
     Ok((turns_map, latest_run_doc))
@@ -542,19 +497,6 @@ async fn recordPermanentCompactionFailure(
     }
 
     sqlx::query(
-        "UPDATE training_runs \
-         SET compaction_due = CASE \
-                 WHEN compaction_due::timestamptz(0) IS DISTINCT FROM $2::timestamptz(0) \
-                 THEN compaction_due \
-             END \
-         WHERE run_id = $1",
-    )
-    .bind(log.run_id)
-    .bind(log.compaction_due)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
         "UPDATE career_checks \
          SET packing_until = NULL, \
              pack_due = CASE \
@@ -564,7 +506,7 @@ async fn recordPermanentCompactionFailure(
          WHERE run_id = $1",
     )
     .bind(log.run_id)
-    .bind(log.compaction_due)
+    .bind(log.pack_due)
     .execute(&mut *tx)
     .await?;
 
@@ -609,7 +551,7 @@ fn parseTurnFromKey(key: &str) -> Option<i32> {
 
 fn deterministicTurnKeys(log: &ClaimedCareerLog, normalized_prefix: &str) -> Vec<String> {
     let turn_numbers: Vec<i32> = if log.saved_turns.is_empty() {
-        let max_turn = log.last_turn.unwrap_or(0).clamp(0, 999);
+        let max_turn = i32::from(log.last_turn.unwrap_or(0)).clamp(0, 999);
         (1..=max_turn).collect()
     } else {
         log.saved_turns
@@ -838,22 +780,6 @@ fn looksLikeRunDoc(val: &Value) -> bool {
         || obj.contains_key("final_stats")
 }
 
-fn isMissingParents(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => true,
-        Some(Value::Array(arr)) => arr.is_empty(),
-        _ => false,
-    }
-}
-
-fn isMissingSummaryMetrics(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(obj)) => obj.is_empty(),
-        _ => false,
-    }
-}
-
 fn resolveRunDoc(
     log: &ClaimedCareerLog,
     latest_run_doc: Option<Value>,
@@ -862,6 +788,38 @@ fn resolveRunDoc(
     let turn_count = resolved_turn_count
         .max(usize::try_from(log.turn_count).unwrap_or(0))
         .max(log.saved_turns.len());
+    let final_stats = rebuildFinalStats(
+        log.speed,
+        log.stamina,
+        log.power,
+        log.guts,
+        log.wit,
+        log.extra.as_ref(),
+    );
+    let deck = rebuildDeck(&log.deck_card_ids, log.extra.as_ref());
+    let sparks = rebuildSparks(
+        &NormalizedCareerSparks {
+            blue_type: log.blue_type.clone(),
+            blue_stars: log.blue_stars,
+            pink_type: log.pink_type.clone(),
+            pink_stars: log.pink_stars,
+            green_stars: log.green_stars,
+            white_count: log.white_count,
+            sparks_3star: log.sparks_3star,
+            factor_ids: log.factor_ids.clone(),
+            factor_levels: log.factor_levels.clone(),
+        },
+        log.extra.as_ref(),
+    );
+    let summary_metrics = rebuildSummaryMetrics(
+        log.fans,
+        log.races_run,
+        log.unspent_sp,
+        log.talent_level,
+        &log.deck_card_ids,
+        log.deck_limit_breaks.as_deref(),
+    );
+
     let fallback = json!({
         "v": 2,
         "run_id": log.run_id,
@@ -876,46 +834,139 @@ fn resolveRunDoc(
         "last_turn": log.last_turn,
         "rank_score": log.rank_score,
         "luck_score": log.luck_score,
-        "final_stats": log.final_stats,
-        "deck": log.deck,
-        "parents": log.parents,
-        "sparks": log.sparks,
-        "summary_metrics": log.summary_metrics,
+        "final_stats": final_stats,
+        "deck": deck,
+        "parents": [],
+        "sparks": sparks,
+        "summary_metrics": summary_metrics,
         "started_at": log.started_at,
         "completed_at": log.completed_at,
     });
 
-    let Some(mut doc) = latest_run_doc else {
+    let Some(doc) = latest_run_doc else {
         return fallback;
     };
-    if let Some(obj) = doc.as_object_mut() {
-        if isMissingParents(obj.get("parents")) && !isMissingParents(Some(&log.parents)) {
-            obj.insert("parents".into(), log.parents.clone());
-        }
-        if isMissingSummaryMetrics(obj.get("summary_metrics"))
-            && !isMissingSummaryMetrics(Some(&log.summary_metrics))
-        {
-            obj.insert("summary_metrics".into(), log.summary_metrics.clone());
+    let Some(mut resolved) = doc.as_object().cloned() else {
+        return fallback;
+    };
+    let Some(fallback_obj) = fallback.as_object() else {
+        return Value::Object(resolved);
+    };
+
+    let db_completed = log.status == "completed";
+
+    for key in [
+        "v",
+        "run_id",
+        "account_id",
+        "region",
+        "scenario_id",
+        "run_mode",
+    ] {
+        if resolved.get(key).is_none_or(Value::is_null) {
+            if let Some(val) = fallback_obj.get(key) {
+                resolved.insert(key.into(), val.clone());
+            }
         }
     }
-    doc
+
+    let doc_status = resolved.get("status").and_then(Value::as_str);
+    if db_completed
+        || doc_status.is_none()
+        || (log.status == "abandoned" && doc_status == Some("in_progress"))
+    {
+        resolved.insert("status".into(), Value::from(log.status.as_str()));
+    }
+
+    let existing_turn_count = resolved
+        .get("turn_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    if resolved.get("turn_count").is_none_or(Value::is_null) || turn_count > existing_turn_count {
+        resolved.insert("turn_count".into(), Value::from(turn_count));
+    }
+
+    for key in [
+        "card_id",
+        "trained_chara_id",
+        "last_turn",
+        "rank_score",
+        "luck_score",
+        "started_at",
+        "completed_at",
+    ] {
+        if let Some(db_val) = fallback_obj.get(key).filter(|v| !v.is_null()) {
+            let doc_missing = resolved.get(key).is_none_or(Value::is_null);
+            if doc_missing || (db_completed && key != "started_at") {
+                resolved.insert(key.into(), db_val.clone());
+            }
+        }
+    }
+
+    let has_non_empty_value = |v: &Value| match v {
+        Value::Null => false,
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    };
+
+    for key in ["final_stats", "deck", "sparks"] {
+        if let Some(db_val) = fallback_obj.get(key).filter(|v| has_non_empty_value(v)) {
+            let doc_empty = resolved.get(key).is_none_or(|v| !has_non_empty_value(v));
+            if doc_empty || db_completed {
+                resolved.insert(key.into(), db_val.clone());
+            }
+        } else if !resolved.contains_key(key) {
+            if let Some(db_val) = fallback_obj.get(key) {
+                resolved.insert(key.into(), db_val.clone());
+            }
+        }
+    }
+
+    if resolved.get("parents").is_none_or(Value::is_null) {
+        resolved.insert("parents".into(), Value::Array(Vec::new()));
+    }
+
+    let db_metrics = fallback_obj
+        .get("summary_metrics")
+        .and_then(Value::as_object);
+    match (
+        resolved
+            .get("summary_metrics")
+            .and_then(Value::as_object)
+            .cloned(),
+        db_metrics,
+    ) {
+        (Some(mut doc_metrics), Some(db_map)) => {
+            for (k, v) in db_map {
+                let doc_missing = doc_metrics.get(k).is_none_or(Value::is_null);
+                if doc_missing || db_completed {
+                    doc_metrics.insert(k.clone(), v.clone());
+                }
+            }
+            resolved.insert("summary_metrics".into(), Value::Object(doc_metrics));
+        }
+        (None, Some(db_map)) => {
+            resolved.insert("summary_metrics".into(), Value::Object(db_map.clone()));
+        }
+        _ => {}
+    }
+
+    Value::Object(resolved)
+}
+
+pub fn resolveFileMonthDate(log: &ClaimedCareerLog) -> NaiveDate {
+    log.file_month.unwrap_or_else(|| {
+        firstOfMonthUtc(
+            log.started_at
+                .or(log.completed_at)
+                .unwrap_or(log.created_at),
+        )
+    })
 }
 
 pub fn resolveFileMonth(log: &ClaimedCareerLog) -> String {
-    for candidate in [
-        log.r2_prefix.as_deref(),
-        log.r2_log_key.as_deref(),
-        log.r2_key.as_deref(),
-    ] {
-        if let Some(month) = candidate.and_then(extractMonthFromPath) {
-            return month;
-        }
-    }
-    log.started_at
-        .or(log.completed_at)
-        .unwrap_or(log.created_at)
-        .format("%Y-%m")
-        .to_string()
+    resolveFileMonthDate(log).format("%Y-%m").to_string()
 }
 
 pub fn resolveLogZstKey(log: &ClaimedCareerLog) -> String {
@@ -924,40 +975,6 @@ pub fn resolveLogZstKey(log: &ClaimedCareerLog) -> String {
         "u/{}/runs/{}/{}/{}/log.json.zst",
         log.account_id, log.run_mode, month, log.run_id
     )
-}
-
-fn extractMonthFromPath(path: &str) -> Option<String> {
-    for seg in path.split('/') {
-        let bytes = seg.as_bytes();
-        if bytes.len() == 7
-            && bytes[0..4].iter().all(u8::is_ascii_digit)
-            && bytes[4] == b'-'
-            && bytes[5..7].iter().all(u8::is_ascii_digit)
-        {
-            let month: u32 = seg[5..7].parse().ok()?;
-            if (1..=12).contains(&month) {
-                return Some(seg.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn extractRunFromArchiveJsonl(jsonl: &str, run_id: Uuid) -> Option<Value> {
-    let target = run_id.to_string();
-    for line in jsonl.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if entry.get("run_id").and_then(Value::as_str) == Some(target.as_str()) {
-            return entry.get("payload").cloned().or(Some(entry));
-        }
-    }
-    None
 }
 
 fn formatFailureReason(kind: &str, key: &str, detail: &str) -> String {
@@ -1003,18 +1020,6 @@ where
             kind, key, &detail,
         ))),
     }
-}
-
-async fn fetchR2TextVerified(
-    r2: &R2Client,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<String>, PackSourceError> {
-    fetchR2Decoded(r2, bucket, key, |packed| {
-        let raw = decompressBytes(packed).map_err(|err| ("corrupt_r2_object", err.to_string()))?;
-        String::from_utf8(raw).map_err(|err| ("invalid_r2_json", err.to_string()))
-    })
-    .await
 }
 
 async fn fetchR2JsonVerified(
@@ -1068,34 +1073,42 @@ mod tests {
             status: "completed".into(),
             card_id: Some(100101),
             trained_chara_id: Some(42),
-            rank_score: Some(21000),
-            luck_score: Some(1.5),
-            final_stats: json!({"speed": 1400}),
-            deck: json!([30028]),
-            parents: json!([{"card_id": 100201}]),
-            sparks: json!({"blue_stars": 3}),
-            summary_metrics: json!({"fans": 100000}),
             has_turn_log: true,
             turn_count: 2,
-            saved_turns: vec![1, 2],
             last_turn: Some(2),
-            r2_key: None,
-            r2_prefix: Some(
-                "u/123456789/runs/manual/2026-11/11111111-1111-1111-1111-111111111111".into(),
-            ),
-            r2_turns_prefix: Some(
-                "u/123456789/runs/manual/2026-11/11111111-1111-1111-1111-111111111111/turns/"
-                    .into(),
-            ),
-            r2_log_key: None,
-            r2_archived_key: None,
+            rank_score: Some(21000),
+            luck_score: Some(1.5),
+            speed: Some(1400),
+            stamina: None,
+            power: None,
+            guts: None,
+            wit: None,
+            deck_card_ids: vec![30028],
+            deck_limit_breaks: None,
+            talent_level: None,
+            fans: Some(100000),
+            races_run: None,
+            unspent_sp: None,
+            blue_type: None,
+            blue_stars: Some(3),
+            pink_type: None,
+            pink_stars: None,
+            green_stars: None,
+            white_count: None,
+            sparks_3star: None,
+            factor_ids: None,
+            factor_levels: None,
+            extra: None,
+            saved_turns: vec![1, 2],
+            file_format: 0,
+            file_month: NaiveDate::from_ymd_opt(2026, 11, 1),
             share_id: None,
             started_at: None,
             completed_at: None,
             created_at: DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
                 .unwrap()
                 .with_timezone(&Utc),
-            compaction_due: Utc::now(),
+            pack_due: Utc::now(),
         }
     }
 
@@ -1241,37 +1254,21 @@ mod tests {
     }
 
     #[test]
-    fn resolvesFileMonthFromPrefixLogKeyR2KeyOrTimestamps() {
+    fn resolvesFileMonthFromFileMonthColumnOrTimestamps() {
         let mut log = sampleLog();
         assert_eq!(
             resolveLogZstKey(&log),
             "u/123456789/runs/manual/2026-11/11111111-1111-1111-1111-111111111111/log.json.zst"
         );
 
-        log.r2_prefix = None;
-        log.r2_log_key = Some(
-            "u/123456789/runs/manual/2026-10/11111111-1111-1111-1111-111111111111/log.json.gz"
-                .into(),
-        );
-        log.r2_key = Some(
-            "u/123456789/runs/manual/2026-09/11111111-1111-1111-1111-111111111111/run.json.gz"
-                .into(),
-        );
-        assert_eq!(resolveFileMonth(&log), "2026-10");
-
-        log.r2_log_key = None;
+        log.file_month = NaiveDate::from_ymd_opt(2026, 9, 1);
         log.run_mode = "independent".into();
-        log.r2_key = Some(
-            "u/123456789/runs/independent/2026-09/11111111-1111-1111-1111-111111111111/run.json.gz"
-                .into(),
-        );
         assert_eq!(
             resolveLogZstKey(&log),
             "u/123456789/runs/independent/2026-09/11111111-1111-1111-1111-111111111111/log.json.zst"
         );
 
-        log.r2_key = Some("u/123456789/runs/2026-00/2026-13/2026-08.json.gz".into());
-        log.r2_archived_key = Some("u/123456789/archives/2026-07.jsonl.gz".into());
+        log.file_month = None;
         log.completed_at = Some(
             DateTime::parse_from_rfc3339("2026-08-20T00:00:00Z")
                 .unwrap()
@@ -1280,7 +1277,6 @@ mod tests {
         assert_eq!(resolveFileMonth(&log), "2026-08");
 
         log.completed_at = None;
-        log.r2_key = None;
         assert_eq!(resolveFileMonth(&log), "2026-12");
     }
 
@@ -1351,24 +1347,78 @@ mod tests {
     }
 
     #[test]
-    fn fillsMissingParentsAndSummaryMetricsFromDbRow() {
+    fn fillsMissingSummaryMetricsFromCareersRowWhilePreservingRunDocParents() {
         let log = sampleLog();
         let resolved = resolveRunDoc(
             &log,
             Some(json!({
                 "v": 2,
                 "status": "completed",
-                "parents": [],
+                "parents": [{"card_id": 100201}],
                 "summary_metrics": {}
             })),
             2,
         );
-        assert_eq!(resolved["parents"], log.parents);
-        assert_eq!(resolved["summary_metrics"], log.summary_metrics);
+        assert_eq!(resolved["parents"], json!([{"card_id": 100201}]));
+        assert_eq!(resolved["summary_metrics"]["fans"], 100000);
+        assert_eq!(resolved["final_stats"], json!({"speed": 1400}));
+        assert_eq!(resolved["deck"], json!([30028]));
     }
 
     #[test]
-    fn zstdArchiveRoundTripsV3WithoutDictionary() {
+    fn completedResolveRunDocPreservesParentsAndMetricsFromInProgressAndStatuslessDocs() {
+        let log = sampleLog();
+
+        let from_in_progress = resolveRunDoc(
+            &log,
+            Some(json!({
+                "v": 2,
+                "status": "in_progress",
+                "parents": [{"card_id": 100201, "blue_stars": 3}],
+                "final_stats": {"speed": 200},
+                "summary_metrics": {
+                    "career_static": {"origin": "turn1"},
+                    "fans": 500
+                },
+                "custom_note": "keep_me"
+            })),
+            2,
+        );
+        assert_eq!(from_in_progress["status"], "completed");
+        assert_eq!(from_in_progress["final_stats"], json!({"speed": 1400}));
+        assert_eq!(from_in_progress["deck"], json!([30028]));
+        assert_eq!(
+            from_in_progress["parents"],
+            json!([{"card_id": 100201, "blue_stars": 3}])
+        );
+        assert_eq!(
+            from_in_progress["summary_metrics"]["career_static"]["origin"],
+            "turn1"
+        );
+        assert_eq!(from_in_progress["summary_metrics"]["fans"], 100000);
+        assert_eq!(from_in_progress["custom_note"], "keep_me");
+
+        let from_statusless = resolveRunDoc(
+            &log,
+            Some(json!({
+                "share_note": "from_share",
+                "parents": [{"card_id": 100301}],
+                "summary_metrics": {"career_static": {"from": "share"}}
+            })),
+            2,
+        );
+        assert_eq!(from_statusless["status"], "completed");
+        assert_eq!(from_statusless["share_note"], "from_share");
+        assert_eq!(from_statusless["parents"], json!([{"card_id": 100301}]));
+        assert_eq!(
+            from_statusless["summary_metrics"]["career_static"]["from"],
+            "share"
+        );
+        assert_eq!(from_statusless["summary_metrics"]["fans"], 100000);
+    }
+
+    #[test]
+    fn zstdLogDocumentRoundTripsCleanly() {
         let log = sampleLog();
         let doc = json!({
             "v": 3,
@@ -1384,9 +1434,9 @@ mod tests {
         let raw = serde_json::to_vec(&doc).unwrap();
         let compressed = zstdBytes(&raw, ARCHIVE_ZSTD_LEVEL).unwrap();
         assert!(compressed.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
-        let unpacked: Value =
-            serde_json::from_slice(&decompressBytes(&compressed).unwrap()).unwrap();
-        assert_eq!(unpacked, doc);
+        let unpacked = decompressBytes(&compressed).unwrap();
+        let parsed: Value = serde_json::from_slice(&unpacked).unwrap();
+        assert_eq!(parsed, doc);
     }
 
     #[tokio::test]
@@ -1439,9 +1489,8 @@ mod tests {
         log.saved_turns = vec![1];
         log.last_turn = None;
         log.share_id = Some("legacyshare1".into());
-        let prefix = log.r2_prefix.clone().unwrap();
+        let prefix = format!("u/{}/runs/manual/2026-11/{}", log.account_id, log.run_id);
         let turns_prefix = format!("{prefix}/turns");
-        log.r2_turns_prefix = Some(turns_prefix.clone());
 
         let state = Arc::new(Mutex::new(MockR2State {
             list_page_size: Some(4),
@@ -1481,7 +1530,7 @@ mod tests {
                         "v": 2,
                         "status": "completed",
                         "share_note": "preserved_from_share",
-                        "parents": [],
+                        "parents": [{"card_id": 100201}],
                         "summary_metrics": {}
                     },
                     "turn_log": {
@@ -1521,15 +1570,15 @@ mod tests {
 
         let resolved_run = resolveRunDoc(&log, latest_run_doc, turns_map.len());
         assert_eq!(resolved_run["share_note"], "preserved_from_share");
-        assert_eq!(resolved_run["parents"], log.parents);
-        assert_eq!(resolved_run["summary_metrics"], log.summary_metrics);
+        assert_eq!(resolved_run["parents"], json!([{"card_id": 100201}]));
+        assert_eq!(resolved_run["summary_metrics"]["fans"], 100000);
     }
 
     #[tokio::test]
     async fn listObjects404FallsBackToDeterministicKeysWhile500RemainsTransient() {
         let log = sampleLog();
-        let prefix = log.r2_prefix.clone().unwrap();
-        let turns_prefix = log.r2_turns_prefix.clone().unwrap();
+        let prefix = format!("u/{}/runs/manual/2026-11/{}", log.account_id, log.run_id);
+        let turns_prefix = format!("{prefix}/turns/");
 
         let state = Arc::new(Mutex::new(MockR2State {
             list_status: Some(StatusCode::NOT_FOUND),
@@ -1586,8 +1635,8 @@ mod tests {
         let mut log = sampleLog();
         log.saved_turns = vec![1];
         log.last_turn = Some(1);
-        let prefix = log.r2_prefix.clone().unwrap();
-        let turns_prefix = log.r2_turns_prefix.clone().unwrap();
+        let prefix = format!("u/{}/runs/manual/2026-11/{}", log.account_id, log.run_id);
+        let turns_prefix = format!("{prefix}/turns/");
         let turn_key = format!("runs/{turns_prefix}001.json.gz");
 
         let state = Arc::new(Mutex::new(MockR2State::default()));
@@ -1677,49 +1726,66 @@ mod tests {
             .connect_with(connection)
             .await?;
         sqlx::raw_sql(
-            "CREATE TEMP TABLE training_runs (
+            "CREATE TEMP TABLE careers (
                  run_id uuid PRIMARY KEY,
                  account_id varchar NOT NULL,
-                 trained_chara_id bigint,
-                 card_id int,
-                 scenario_id int NOT NULL,
                  region varchar NOT NULL DEFAULT 'global',
                  run_mode varchar NOT NULL,
                  status varchar NOT NULL DEFAULT 'completed',
+                 scenario_id int NOT NULL,
+                 card_id int,
+                 trained_chara_id bigint,
+                 started_at timestamptz(0),
+                 completed_at timestamptz(0),
+                 created_at timestamptz(0) NOT NULL DEFAULT NOW(),
+                 updated_at timestamptz(0) NOT NULL DEFAULT NOW(),
                  has_turn_log boolean NOT NULL DEFAULT FALSE,
-                 turn_count int NOT NULL DEFAULT 0,
-                 last_turn int,
-                 saved_turns smallint[] NOT NULL DEFAULT '{}',
-                 r2_key text,
-                 r2_prefix text,
-                 r2_turns_prefix text,
-                 r2_log_key text,
-                 r2_archived_key text,
-                 r2_size_bytes bigint,
-                 rank_score bigint,
+                 turn_count smallint NOT NULL DEFAULT 0,
+                 last_turn smallint,
+                 rank_score int,
                  luck_score double precision,
-                 final_stats jsonb NOT NULL DEFAULT '{}'::jsonb,
-                 deck jsonb NOT NULL DEFAULT '[]'::jsonb,
-                 parents jsonb NOT NULL DEFAULT '[]'::jsonb,
-                 sparks jsonb NOT NULL DEFAULT '{}'::jsonb,
-                 summary_metrics jsonb NOT NULL DEFAULT '{}'::jsonb,
+                 speed smallint,
+                 stamina smallint,
+                 power smallint,
+                 guts smallint,
+                 wit smallint,
+                 deck_card_ids int[] NOT NULL DEFAULT '{}',
+                 deck_limit_breaks smallint[],
+                 talent_level smallint,
+                 final_skill_ids int[],
+                 fans bigint,
+                 races_run smallint,
+                 unspent_sp int,
+                 blue_type varchar(16),
+                 blue_stars smallint,
+                 pink_type varchar(16),
+                 pink_stars smallint,
+                 green_stars smallint,
+                 white_count smallint,
+                 sparks_3star smallint,
+                 factor_ids int[],
+                 factor_levels smallint[],
+                 extra jsonb,
+                 signed boolean NOT NULL DEFAULT FALSE,
+                 bot_verification varchar(16) NOT NULL DEFAULT 'unseen',
+                 file_format smallint NOT NULL DEFAULT 0,
+                 file_month date,
+                 file_bytes int,
                  share_id varchar,
-                 compaction_due timestamptz,
-                 started_at timestamptz,
-                 completed_at timestamptz,
-                 created_at timestamptz NOT NULL DEFAULT NOW(),
-                 updated_at timestamptz NOT NULL DEFAULT NOW()
-             );
-             CREATE TEMP TABLE careers (
-                 run_id uuid PRIMARY KEY,
-                 file_format smallint NOT NULL DEFAULT 0
+                 visibility varchar NOT NULL DEFAULT 'private',
+                 share_scope varchar NOT NULL DEFAULT 'summary_only',
+                 redact_trainer boolean NOT NULL DEFAULT FALSE,
+                 auto_shared boolean NOT NULL DEFAULT FALSE,
+                 sharing_decided boolean NOT NULL DEFAULT FALSE
              );
              CREATE TEMP TABLE career_checks (
                  run_id uuid PRIMARY KEY,
                  saved_turns smallint[] NOT NULL DEFAULT '{}',
                  pack_due timestamptz(0),
                  packing_until timestamptz(0),
-                 rollup_counted boolean NOT NULL DEFAULT FALSE
+                 rollup_counted boolean NOT NULL DEFAULT FALSE,
+                 log_check jsonb,
+                 log_prints int[]
              );
              CREATE TEMP TABLE storage_copy_failures (
                  name text NOT NULL,
@@ -1760,7 +1826,7 @@ mod tests {
                     "v": 2,
                     "status": "completed",
                     "origin": "legacy_share",
-                    "parents": [],
+                    "parents": [{"card_id": 100201}],
                     "summary_metrics": {}
                 },
                 "turn_log": { "turns": [{ "turn": 73, "payload": { "s": 1300 } }] }
@@ -1784,43 +1850,45 @@ mod tests {
         let due = Utc::now() - chrono::Duration::minutes(1);
 
         sqlx::query(
-            "INSERT INTO training_runs (
+            "INSERT INTO careers (
                  run_id, account_id, scenario_id, region, run_mode, status,
-                 has_turn_log, turn_count, saved_turns, last_turn,
-                 parents, summary_metrics, r2_prefix, r2_turns_prefix, share_id, compaction_due
+                 has_turn_log, turn_count, last_turn, fans,
+                 file_format, file_month, share_id
              ) VALUES (
                  $1, '123456789', 5, 'global', 'manual', 'completed',
-                 TRUE, 1, '{1}', NULL,
-                 '[{\"card_id\": 100201}]'::jsonb, '{\"fans\": 88000}'::jsonb,
-                 $2, $3, 'sh_legacy', $4
+                 TRUE, 1, NULL, 88000,
+                 0, DATE '2026-10-01', 'sh_legacy'
              )",
         )
         .bind(run_id)
-        .bind(&prefix)
-        .bind(&turns_prefix)
+        .execute(&db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO career_checks (run_id, saved_turns, pack_due) VALUES ($1, '{1}', $2)",
+        )
+        .bind(run_id)
         .bind(due)
         .execute(&db)
         .await?;
-        sqlx::query("INSERT INTO career_checks (run_id, pack_due) VALUES ($1, $2)")
-            .bind(run_id)
-            .bind(due)
-            .execute(&db)
-            .await?;
 
         let claimed = claimDueBatch(&db, 10).await?;
         assert_eq!(claimed.len(), 1);
         packOne(&db, &r2, &work_dir, &claimed[0], Duration::ZERO).await?;
 
-        let (r2_log_key, compaction_due): (Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
-            "SELECT r2_log_key, compaction_due FROM training_runs WHERE run_id = $1",
-        )
-        .bind(run_id)
-        .fetch_one(&db)
-        .await?;
-        let expected_key = format!("{prefix}/log.json.zst");
-        assert_eq!(r2_log_key.as_deref(), Some(expected_key.as_str()));
-        assert!(compaction_due.is_none());
+        let (file_format, file_bytes, pack_due): (i16, Option<i32>, Option<DateTime<Utc>>) =
+            sqlx::query_as(
+                "SELECT c.file_format, c.file_bytes, cc.pack_due \
+                 FROM careers c JOIN career_checks cc ON cc.run_id = c.run_id \
+                 WHERE c.run_id = $1",
+            )
+            .bind(run_id)
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(file_format, 1);
+        assert!(file_bytes.unwrap_or(0) > 0);
+        assert!(pack_due.is_none());
 
+        let expected_key = format!("{prefix}/log.json.zst");
         let packed_bytes = state
             .lock()
             .unwrap()
@@ -1850,33 +1918,41 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "uses temporary tables in a local PostgreSQL database"]
-    async fn packOneArchivesZeroTurnManualCareerPreservingParentsAndSummaryMetrics(
-    ) -> anyhow::Result<()> {
+    async fn packOneArchivesZeroTurnManualCareerPreservingRunDocMetadata() -> anyhow::Result<()> {
         let db = openRunLogTestDb().await?;
         let state = Arc::new(Mutex::new(MockR2State::default()));
+        let run_id = Uuid::new_v4();
+        let prefix = format!("u/123456789/runs/manual/2026-08/{run_id}");
+        let meta_key = runMetaKey(&prefix);
+
+        {
+            let mut guard = state.lock().unwrap();
+            let run_gz = gzipBytes(&serde_json::to_vec(&json!({
+                "v": 2,
+                "status": "completed",
+                "parents": [{"card_id": 100301, "blue_stars": 3}],
+                "summary_metrics": {"fans": 125000, "career_static": {"ok": true}}
+            }))?)?;
+            guard.objects.insert(format!("runs/{meta_key}"), run_gz);
+        }
+
         let r2 = spawnMockR2(Arc::clone(&state)).await;
         let work_dir = WorkDir::disabled();
 
-        let run_id = Uuid::new_v4();
         let started_at = DateTime::parse_from_rfc3339("2026-08-15T12:00:00Z")?.with_timezone(&Utc);
         let due = Utc::now() - chrono::Duration::minutes(1);
 
         sqlx::query(
-            "INSERT INTO training_runs (
+            "INSERT INTO careers (
                  run_id, account_id, scenario_id, region, run_mode, status,
-                 has_turn_log, turn_count, saved_turns, last_turn,
-                 parents, summary_metrics, started_at, compaction_due
+                 has_turn_log, turn_count, last_turn, fans, started_at, file_format
              ) VALUES (
                  $1, '123456789', 5, 'global', 'manual', 'completed',
-                 FALSE, 0, '{}', NULL,
-                 '[{\"card_id\": 100301, \"blue_stars\": 3}]'::jsonb,
-                 '{\"fans\": 125000, \"career_static\": {\"ok\": true}}'::jsonb,
-                 $2, $3
+                 FALSE, 0, NULL, 125000, $2, 0
              )",
         )
         .bind(run_id)
         .bind(started_at)
-        .bind(due)
         .execute(&db)
         .await?;
         sqlx::query("INSERT INTO career_checks (run_id, pack_due) VALUES ($1, $2)")
@@ -1889,21 +1965,25 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         packOne(&db, &r2, &work_dir, &claimed[0], Duration::ZERO).await?;
 
-        let expected_key = format!("u/123456789/runs/manual/2026-08/{run_id}/log.json.zst");
-        let (r2_log_key, r2_size_bytes, compaction_due): (
-            Option<String>,
-            Option<i64>,
+        let (file_format, file_month, file_bytes, pack_due): (
+            i16,
+            Option<NaiveDate>,
+            Option<i32>,
             Option<DateTime<Utc>>,
         ) = sqlx::query_as(
-            "SELECT r2_log_key, r2_size_bytes, compaction_due FROM training_runs WHERE run_id = $1",
+            "SELECT c.file_format, c.file_month, c.file_bytes, cc.pack_due \
+             FROM careers c JOIN career_checks cc ON cc.run_id = c.run_id \
+             WHERE c.run_id = $1",
         )
         .bind(run_id)
         .fetch_one(&db)
         .await?;
-        assert_eq!(r2_log_key.as_deref(), Some(expected_key.as_str()));
-        assert!(r2_size_bytes.unwrap_or(0) > 0);
-        assert!(compaction_due.is_none());
+        assert_eq!(file_format, 1);
+        assert_eq!(file_month, NaiveDate::from_ymd_opt(2026, 8, 1));
+        assert!(file_bytes.unwrap_or(0) > 0);
+        assert!(pack_due.is_none());
 
+        let expected_key = format!("{prefix}/log.json.zst");
         let packed_bytes = state
             .lock()
             .unwrap()
@@ -1941,38 +2021,29 @@ mod tests {
         let work_dir = WorkDir::disabled();
 
         let run_id = Uuid::new_v4();
-        let prefix = format!("u/123456789/runs/manual/2026-11/{run_id}");
-        let turns_prefix = format!("{prefix}/turns/");
         let due = Utc::now() - chrono::Duration::minutes(1);
         let old_updated = Utc::now() - chrono::Duration::days(10);
 
         sqlx::query(
-            "INSERT INTO training_runs (
+            "INSERT INTO careers (
                  run_id, account_id, scenario_id, region, run_mode, status,
-                 has_turn_log, turn_count, saved_turns, last_turn,
-                 r2_prefix, r2_turns_prefix, compaction_due, updated_at
+                 has_turn_log, turn_count, last_turn, file_format, file_month, updated_at
              ) VALUES (
                  $1, '123456789', 5, 'global', 'manual', 'abandoned',
-                 TRUE, 12, '{1, 2}', 12,
-                 $2, $3, $4, $5
+                 TRUE, 12, 12, 0, DATE '2026-11-01', $2
              )",
         )
         .bind(run_id)
-        .bind(&prefix)
-        .bind(&turns_prefix)
-        .bind(due)
         .bind(old_updated)
         .execute(&db)
         .await?;
-        sqlx::query("INSERT INTO careers (run_id, file_format) VALUES ($1, 0)")
-            .bind(run_id)
-            .execute(&db)
-            .await?;
-        sqlx::query("INSERT INTO career_checks (run_id, pack_due) VALUES ($1, $2)")
-            .bind(run_id)
-            .bind(due)
-            .execute(&db)
-            .await?;
+        sqlx::query(
+            "INSERT INTO career_checks (run_id, saved_turns, pack_due) VALUES ($1, '{1, 2}', $2)",
+        )
+        .bind(run_id)
+        .bind(due)
+        .execute(&db)
+        .await?;
 
         let claimed = claimDueBatch(&db, 10).await?;
         assert_eq!(claimed.len(), 1);
@@ -1980,20 +2051,19 @@ mod tests {
 
         assert!(state.lock().unwrap().objects.is_empty());
 
-        let (r2_log_key, compaction_due): (Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
-            "SELECT r2_log_key, compaction_due FROM training_runs WHERE run_id = $1",
+        let (file_format, pack_due, packing_until): (
+            i16,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+        ) = sqlx::query_as(
+            "SELECT c.file_format, cc.pack_due, cc.packing_until \
+             FROM careers c JOIN career_checks cc ON cc.run_id = c.run_id \
+             WHERE c.run_id = $1",
         )
         .bind(run_id)
         .fetch_one(&db)
         .await?;
-        assert!(r2_log_key.is_none());
-        assert!(compaction_due.is_none());
-
-        let (pack_due, packing_until): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
-            sqlx::query_as("SELECT pack_due, packing_until FROM career_checks WHERE run_id = $1")
-                .bind(run_id)
-                .fetch_one(&db)
-                .await?;
+        assert_eq!(file_format, 0);
         assert!(pack_due.is_none());
         assert!(packing_until.is_none());
 
@@ -2018,12 +2088,10 @@ mod tests {
         let state = Arc::new(Mutex::new(MockR2State::default()));
 
         let corrupt_id = Uuid::new_v4();
-        let corrupt_prefix = format!("u/123456789/runs/manual/2026-11/{corrupt_id}");
-        let corrupt_turns = format!("{corrupt_prefix}/turns/");
+        let corrupt_turns = format!("u/123456789/runs/manual/2026-11/{corrupt_id}/turns/");
 
         let transient_id = Uuid::new_v4();
-        let transient_prefix = format!("u/123456789/runs/manual/2026-11/{transient_id}");
-        let transient_turns = format!("{transient_prefix}/turns/");
+        let transient_turns = format!("u/123456789/runs/manual/2026-11/{transient_id}/turns/");
 
         {
             let mut guard = state.lock().unwrap();
@@ -2035,43 +2103,36 @@ mod tests {
                 .scripted_gets
                 .entry(format!("runs/{transient_turns}001.json.gz"))
                 .or_default()
-                .push_back((StatusCode::INTERNAL_SERVER_ERROR, b"retry me".to_vec()));
+                .push_back((StatusCode::SERVICE_UNAVAILABLE, b"try again".to_vec()));
         }
 
         let r2 = spawnMockR2(Arc::clone(&state)).await;
         let work_dir = WorkDir::disabled();
         let due = Utc::now() - chrono::Duration::minutes(1);
 
-        for (id, prefix, turns) in [
-            (corrupt_id, &corrupt_prefix, &corrupt_turns),
-            (transient_id, &transient_prefix, &transient_turns),
-        ] {
+        for id in [corrupt_id, transient_id] {
             sqlx::query(
-                "INSERT INTO training_runs (
+                "INSERT INTO careers (
                      run_id, account_id, scenario_id, region, run_mode, status,
-                     has_turn_log, turn_count, saved_turns, last_turn,
-                     r2_prefix, r2_turns_prefix, compaction_due
+                     has_turn_log, turn_count, last_turn, file_format, file_month
                  ) VALUES (
                      $1, '123456789', 5, 'global', 'manual', 'completed',
-                     TRUE, 1, '{1}', 1,
-                     $2, $3, $4
+                     TRUE, 1, 1, 0, DATE '2026-11-01'
                  )",
             )
             .bind(id)
-            .bind(prefix)
-            .bind(turns)
+            .execute(&db)
+            .await?;
+            sqlx::query(
+                "INSERT INTO career_checks (run_id, saved_turns, pack_due) VALUES ($1, '{1}', $2)",
+            )
+            .bind(id)
             .bind(due)
             .execute(&db)
             .await?;
-            sqlx::query("INSERT INTO career_checks (run_id, pack_due) VALUES ($1, $2)")
-                .bind(id)
-                .bind(due)
-                .execute(&db)
-                .await?;
         }
 
-        let claimed_count = packRound(&db, &r2, &work_dir).await?;
-        assert_eq!(claimed_count, 2);
+        assert_eq!(packRound(&db, &r2, &work_dir).await?, 2);
 
         let corrupt_reason: String = sqlx::query_scalar(
             "SELECT reason FROM storage_copy_failures WHERE name = $1 AND id = $2",
@@ -2098,129 +2159,13 @@ mod tests {
         .await?;
         assert_eq!(transient_failures, 0);
 
-        let (transient_due, transient_until): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
+        let (transient_due, transient_lease): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
             sqlx::query_as("SELECT pack_due, packing_until FROM career_checks WHERE run_id = $1")
                 .bind(transient_id)
                 .fetch_one(&db)
                 .await?;
-        assert!(transient_due.unwrap() > Utc::now());
-        assert!(transient_until.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "uses temporary tables in a local PostgreSQL database"]
-    async fn resolveFileMonthMatchesBackendCareerExtractFileMonthAcrossCareerTypes(
-    ) -> anyhow::Result<()> {
-        let db = openRunLogTestDb().await?;
-        sqlx::raw_sql(
-            "CREATE OR REPLACE FUNCTION pg_temp.career_extract_file_month(
-                 p_r2_prefix TEXT,
-                 p_r2_log_key TEXT,
-                 p_r2_key TEXT,
-                 p_fallback_ts TIMESTAMPTZ
-             )
-             RETURNS DATE LANGUAGE SQL IMMUTABLE AS $$
-                 SELECT COALESCE(
-                     (
-                         SELECT (m || '-01')::date
-                         FROM (
-                             SELECT COALESCE(
-                                 substring(p_r2_prefix FROM '(?:^|/)([0-9]{4}-(?:0[1-9]|1[0-2]))(?:/|$)'),
-                                 substring(p_r2_log_key FROM '(?:^|/)([0-9]{4}-(?:0[1-9]|1[0-2]))(?:/|$)'),
-                                 substring(p_r2_key FROM '(?:^|/)([0-9]{4}-(?:0[1-9]|1[0-2]))(?:/|$)')
-                             ) AS m
-                         ) sub
-                         WHERE m IS NOT NULL
-                     ),
-                     date_trunc('month', p_fallback_ts AT TIME ZONE 'UTC')::date
-                 )
-             $$;",
-        )
-        .execute(&db)
-        .await?;
-
-        let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
-        let mut cases = Vec::new();
-
-        let manual = sampleLog();
-        cases.push(("manual_with_prefix", manual));
-
-        let mut independent = sampleLog();
-        independent.run_mode = "independent".into();
-        independent.r2_prefix = None;
-        independent.r2_turns_prefix = None;
-        independent.r2_key = Some(format!(
-            "u/123456789/runs/independent/2026-09/{}/run.json.gz",
-            independent.run_id
-        ));
-        independent.started_at = Some(ts("2026-10-02T00:00:00Z"));
-        cases.push(("independent_with_r2_key", independent));
-
-        let mut monthly_archived = sampleLog();
-        monthly_archived.r2_prefix = None;
-        monthly_archived.r2_turns_prefix = None;
-        monthly_archived.r2_archived_key = Some("u/123456789/archives/2026-07.jsonl.gz".into());
-        monthly_archived.started_at = Some(ts("2026-06-30T23:30:00Z"));
-        monthly_archived.completed_at = Some(ts("2026-07-01T00:30:00Z"));
-        cases.push(("monthly_archived_no_prefix", monthly_archived));
-
-        let mut db_only = sampleLog();
-        db_only.has_turn_log = false;
-        db_only.turn_count = 0;
-        db_only.saved_turns.clear();
-        db_only.last_turn = None;
-        db_only.r2_prefix = None;
-        db_only.r2_turns_prefix = None;
-        db_only.started_at = None;
-        db_only.completed_at = Some(ts("2026-04-30T23:59:59Z"));
-        db_only.created_at = ts("2026-05-01T00:00:01Z");
-        cases.push(("db_only_manual", db_only));
-
-        for (label, log) in cases {
-            let fallback = log
-                .started_at
-                .or(log.completed_at)
-                .unwrap_or(log.created_at);
-            let pg_before: String = sqlx::query_scalar(
-                "SELECT to_char(pg_temp.career_extract_file_month($1, $2, $3, $4), 'YYYY-MM')",
-            )
-            .bind(&log.r2_prefix)
-            .bind(&log.r2_log_key)
-            .bind(&log.r2_key)
-            .bind(fallback)
-            .fetch_one(&db)
-            .await?;
-
-            let rust_month = resolveFileMonth(&log);
-            assert_eq!(rust_month, pg_before, "{label} before pack");
-
-            let packed_key = resolveLogZstKey(&log);
-            let (after_log_key, after_r2_key) = if log.run_mode == "independent" {
-                (log.r2_log_key.as_deref(), Some(packed_key.as_str()))
-            } else {
-                (Some(packed_key.as_str()), log.r2_key.as_deref())
-            };
-            let pg_after: String = sqlx::query_scalar(
-                "SELECT to_char(pg_temp.career_extract_file_month($1, $2, $3, $4), 'YYYY-MM')",
-            )
-            .bind(&log.r2_prefix)
-            .bind(after_log_key)
-            .bind(after_r2_key)
-            .bind(fallback)
-            .fetch_one(&db)
-            .await?;
-            assert_eq!(rust_month, pg_after, "{label} after pack");
-            assert_eq!(
-                packed_key,
-                format!(
-                    "u/{}/runs/{}/{}/{}/log.json.zst",
-                    log.account_id, log.run_mode, pg_after, log.run_id
-                ),
-                "{label} key"
-            );
-        }
-
+        assert!(transient_due.unwrap() > due);
+        assert!(transient_lease.is_none());
         Ok(())
     }
 }
